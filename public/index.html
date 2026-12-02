@@ -358,10 +358,11 @@
           <div id="tabAppointments" class="admin-tab-pane active">
             <div class="tab-toolbar">
               <div class="filter-group">
-                <label for="filterAdminDate">Fecha:</label>
+                <button id="btnFilterPendingFuture" class="btn-sm btn-filter active" title="Ver solo citas pendientes del día de hoy y futuras">⏳ Pendientes (Hoy y futuras)</button>
+                <button id="btnFilterToday" class="btn-sm btn-filter" title="Ver citas pendientes de hoy">📅 Hoy</button>
+                <label for="filterAdminDate" class="toolbar-label">Fecha:</label>
                 <input type="date" id="filterAdminDate" class="form-control-sm">
-                <button id="btnFilterToday" class="btn-sm btn-outline">Hoy</button>
-                <button id="btnFilterAll" class="btn-sm btn-outline">Ver todas</button>
+                <button id="btnFilterAll" class="btn-sm btn-filter" title="Ver citas pendientes y confirmadas de hoy y futuras">📋 Agenda (Hoy y futuras)</button>
               </div>
               <button id="btnRefreshAppointments" class="btn-icon" title="Actualizar">🔄</button>
             </div>
@@ -376,7 +377,7 @@
             <div class="friends-layout">
               <div class="friends-sidebar">
                 <div class="search-box">
-                  <input type="text" id="searchFriendInput" placeholder="Buscar amigo por nombre..." class="form-control">
+                  <input type="text" id="searchFriendInput" placeholder="Buscar por nombre o teléfono..." class="form-control">
                 </div>
                 <div id="friendsList" class="friends-list">
                   <!-- Rellenado dinámicamente -->
@@ -384,7 +385,7 @@
               </div>
 
               <div id="friendDetailCard" class="friend-detail-card empty-state">
-                <p>Selecciona un amigo de la lista para ver su historial de citas y notas de tintes/productos.</p>
+                <p>Selecciona un amigo de la lista para ver su historial de citas acumuladas, observaciones y notas de tintes.</p>
               </div>
             </div>
           </div>

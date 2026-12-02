@@ -948,6 +948,41 @@ body {
   cursor: pointer;
   border: 1px solid var(--border-light);
   background: var(--bg-warm-light);
+  color: var(--text-primary);
+  font-weight: 500;
+  transition: all 0.2s ease;
+}
+
+.btn-filter {
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  border: 1px solid var(--border-light);
+  background: var(--bg-warm-light);
+  color: var(--text-secondary);
+  font-weight: 500;
+  transition: all 0.2s ease;
+}
+
+.btn-filter:hover {
+  background: var(--bg-warm-tint);
+  border-color: var(--accent-gold);
+  color: var(--text-primary);
+}
+
+.btn-filter.active {
+  background: var(--accent-gold);
+  border-color: var(--accent-gold);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.toolbar-label {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+  margin-left: 4px;
 }
 
 .btn-icon {
@@ -1135,6 +1170,7 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
 }
 
 .friend-item-btn:hover {
@@ -1146,6 +1182,32 @@ body {
   background-color: var(--text-primary);
   color: #FFFFFF;
   border-color: var(--text-primary);
+}
+
+.friend-btn-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.friend-btn-name {
+  font-weight: 600;
+}
+
+.friend-btn-phone {
+  font-size: 0.76rem;
+  font-weight: 400;
+  opacity: 0.85;
+}
+
+.friend-btn-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.friend-has-obs {
+  font-size: 0.9rem;
 }
 
 .friend-detail-card {
@@ -1165,15 +1227,77 @@ body {
   font-size: 0.88rem;
 }
 
+.friend-header-box {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
 .friend-card-title {
   font-family: var(--font-serif);
   font-size: 1.3rem;
+  margin-bottom: 2px;
+}
+
+.friend-card-phone {
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.btn-danger-outline {
+  padding: 6px 12px;
+  font-size: 0.78rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid #E53E3E;
+  background: transparent;
+  color: #E53E3E;
+  cursor: pointer;
+  font-weight: 600;
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.btn-danger-outline:hover {
+  background: #E53E3E;
+  color: #FFFFFF;
+}
+
+/* CAJA DE OBSERVACIONES QUE PUSO EL AMIGO AL RESERVAR */
+.client-observation-box {
+  background-color: #FEFCF6;
+  border: 1px solid #ECC94B;
+  border-left: 4px solid var(--accent-gold);
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  margin: 12px 0;
+}
+
+.client-observation-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #744210;
   margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.client-observation-text {
+  font-size: 0.88rem;
+  color: #2D3748;
+  line-height: 1.4;
+}
+
+.client-observation-text em {
+  font-style: italic;
+  font-weight: 500;
 }
 
 .friend-history-box {
-  margin: 12px 0;
-  max-height: 140px;
+  margin: 10px 0;
+  max-height: 170px;
   overflow-y: auto;
   border: 1px solid var(--border-light);
   border-radius: var(--radius-sm);
@@ -1183,13 +1307,41 @@ body {
 
 .history-item {
   font-size: 0.8rem;
-  padding: 4px 0;
+  padding: 6px 0;
   border-bottom: 1px dashed var(--border-light);
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
+  gap: 4px;
 }
+
 .history-item:last-child {
   border-bottom: none;
+}
+
+.history-main {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.history-service {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.history-client-note {
+  font-size: 0.78rem;
+  color: #4A5568;
+  background: #F7FAFC;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border-left: 3px solid var(--accent-gold);
+}
+
+.friend-footer-actions {
+  margin-top: 12px;
 }
 
 .notes-textarea {

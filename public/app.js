@@ -8,6 +8,8 @@ const state = {
   workingDays: [1, 2, 3, 4, 5, 6],
   adminToken: localStorage.getItem('pelu_admin_token') || null,
   activeAdminTab: 'tabAppointments',
+  appointmentsFilterMode: 'pending_future',
+  selectedFriendId: null,
   selectedFriendName: null
 };
 
@@ -549,19 +551,42 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 
 // ========================================================
 // PESTAÑA 1: CITAS Y WHATSAPP
+// Por defecto solo se ven las pendientes en el día de hoy y futuras (ocultando pasadas)
 // ========================================================
 async function loadAdminAppointments() {
   if (!state.adminToken) return;
 
-  const dateFilter = document.getElementById('filterAdminDate').value;
+  const mode = state.appointmentsFilterMode || 'pending_future';
+  const dateInput = document.getElementById('filterAdminDate');
+  const todayIso = formatDateToIso(new Date());
+  if (dateInput) {
+    dateInput.min = todayIso;
+  }
+  const dateFilter = dateInput ? dateInput.value : '';
   const listContainer = document.getElementById('appointmentsList');
   const badgeCount = document.getElementById('pendingBadgeCount');
+
+  // Actualizar clases activas en los botones de filtro
+  const btnPending = document.getElementById('btnFilterPendingFuture');
+  const btnToday = document.getElementById('btnFilterToday');
+  const btnAll = document.getElementById('btnFilterAll');
+  if (btnPending) btnPending.classList.toggle('active', mode === 'pending_future');
+  if (btnToday) btnToday.classList.toggle('active', mode === 'today');
+  if (btnAll) btnAll.classList.toggle('active', mode === 'active_future');
 
   listContainer.innerHTML = '<div class="loading-state">Cargando citas...</div>';
 
   try {
     let url = '/api/admin/appointments';
-    if (dateFilter) url += `?date=${encodeURIComponent(dateFilter)}`;
+    if (mode === 'pending_future') {
+      url += '?filter=pending_future';
+    } else if (mode === 'today') {
+      url += `?date=${encodeURIComponent(todayIso)}`;
+    } else if (mode === 'date' && dateFilter) {
+      url += `?date=${encodeURIComponent(dateFilter)}`;
+    } else if (mode === 'active_future') {
+      url += '?filter=active_future';
+    }
 
     const res = await fetch(url, {
       headers: { 'Authorization': `Bearer ${state.adminToken}` }
@@ -586,7 +611,11 @@ async function loadAdminAppointments() {
     }
 
     if (appointments.length === 0) {
-      listContainer.innerHTML = '<div class="empty-state">No hay citas registradas para esta selección.</div>';
+      if (mode === 'pending_future') {
+        listContainer.innerHTML = '<div class="empty-state">🎉 No hay citas pendientes para hoy ni para fechas futuras. ¡Tu agenda está al día!</div>';
+      } else {
+        listContainer.innerHTML = '<div class="empty-state">No hay citas registradas para esta selección.</div>';
+      }
       return;
     }
 
@@ -725,6 +754,7 @@ async function rejectAppointment(id, phone, name, service, date, time) {
 
 // ========================================================
 // PESTAÑA 2: FICHAS DE AMIGOS Y TINTES
+// Citas acumuladas por teléfono, observaciones del cliente y botón para eliminar ficha
 // ========================================================
 async function loadAdminFriends() {
   if (!state.adminToken) return;
@@ -744,42 +774,59 @@ async function loadAdminFriends() {
       return;
     }
 
-    friendsList.innerHTML = friends.map(f => `
-      <button class="friend-item-btn ${state.selectedFriendName === f.client_name ? 'active' : ''}" data-name="${escapeHtml(f.client_name)}">
-        <span>${escapeHtml(f.client_name)}</span>
-        <span class="badge-count">${f.total_appointments}</span>
-      </button>
-    `).join('');
+    friendsList.innerHTML = friends.map(f => {
+      const isSelected = (state.selectedFriendId && state.selectedFriendId === f.id) || 
+                         (!state.selectedFriendId && state.selectedFriendName === f.client_name);
+      return `
+        <button class="friend-item-btn ${isSelected ? 'active' : ''}" data-id="${f.id}" data-name="${escapeHtml(f.client_name)}" data-phone="${escapeHtml(f.client_phone || '')}">
+          <div class="friend-btn-info">
+            <span class="friend-btn-name">${escapeHtml(f.client_name)}</span>
+            ${f.client_phone ? `<span class="friend-btn-phone">📱 ${escapeHtml(f.client_phone)}</span>` : ''}
+          </div>
+          <div class="friend-btn-meta">
+            ${f.last_client_observation ? '<span class="friend-has-obs" title="Tiene observaciones en reservas">💬</span>' : ''}
+            <span class="badge-count" title="${f.total_appointments} citas acumuladas">${f.total_appointments}</span>
+          </div>
+        </button>
+      `;
+    }).join('');
 
     document.querySelectorAll('.friend-item-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        selectFriendCard(btn.dataset.name);
+        selectFriendCard(btn.dataset.id, btn.dataset.name);
       });
     });
 
     const searchInput = document.getElementById('searchFriendInput');
-    searchInput.oninput = () => {
-      const q = searchInput.value.toLowerCase().trim();
-      document.querySelectorAll('.friend-item-btn').forEach(btn => {
-        const name = btn.dataset.name.toLowerCase();
-        btn.style.display = name.includes(q) ? 'flex' : 'none';
-      });
-    };
+    if (searchInput) {
+      searchInput.oninput = () => {
+        const q = searchInput.value.toLowerCase().trim();
+        document.querySelectorAll('.friend-item-btn').forEach(btn => {
+          const name = (btn.dataset.name || '').toLowerCase();
+          const phone = (btn.dataset.phone || '').toLowerCase();
+          btn.style.display = (name.includes(q) || phone.includes(q)) ? 'flex' : 'none';
+        });
+      };
+    }
 
-    if (state.selectedFriendName) {
-      selectFriendCard(state.selectedFriendName);
+    if (state.selectedFriendId || state.selectedFriendName) {
+      selectFriendCard(state.selectedFriendId, state.selectedFriendName);
     }
 
   } catch (err) {
     console.error('Error cargando amigos:', err);
+    friendsList.innerHTML = '<div class="error-msg">Error al cargar amigos</div>';
   }
 }
 
-async function selectFriendCard(clientName) {
-  state.selectedFriendName = clientName;
+async function selectFriendCard(friendId, friendName) {
+  state.selectedFriendId = friendId ? parseInt(friendId, 10) : null;
+  state.selectedFriendName = friendName || '';
 
   document.querySelectorAll('.friend-item-btn').forEach(b => {
-    b.classList.toggle('active', b.dataset.name === clientName);
+    const matchId = friendId && b.dataset.id === String(friendId);
+    const matchName = !friendId && friendName && b.dataset.name === friendName;
+    b.classList.toggle('active', Boolean(matchId || matchName));
   });
 
   const detailBox = document.getElementById('friendDetailCard');
@@ -787,43 +834,71 @@ async function selectFriendCard(clientName) {
   detailBox.innerHTML = '<div class="loading-state">Cargando ficha técnica...</div>';
 
   try {
-    const res = await fetch(`/api/admin/friends/${encodeURIComponent(clientName)}`, {
+    const lookupKey = friendId || friendName;
+    const res = await fetch(`/api/admin/friends/${encodeURIComponent(lookupKey)}`, {
       headers: { 'Authorization': `Bearer ${state.adminToken}` }
     });
     const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Error al cargar ficha');
 
     const historyItems = (data.history || []).map(h => `
       <div class="history-item">
-        <span><strong>${formatDisplayDate(h.date)}</strong> (${escapeHtml(h.time)}h)</span>
-        <span>${escapeHtml(h.service)}</span>
+        <div class="history-main">
+          <span><strong>${formatDisplayDate(h.date)}</strong> (${escapeHtml(h.time)} h)</span>
+          <span class="history-service">${escapeHtml(h.service)}</span>
+          <span class="app-status-badge status-badge-${escapeHtml(h.status)}">
+            ${h.status === 'confirmed' ? 'Confirmada' : (h.status === 'pending' ? 'Pendiente' : 'Cancelada')}
+          </span>
+        </div>
+        ${h.notes ? `<div class="history-client-note">💬 <strong>Observación del amigo:</strong> <em>"${escapeHtml(h.notes)}"</em></div>` : ''}
       </div>
     `).join('');
 
     detailBox.innerHTML = `
-      <h3 class="friend-card-title">Ficha de: ${escapeHtml(data.client_name)}</h3>
-      <p class="field-hint">Ficha privada del peluquero con fórmulas y observaciones históricas.</p>
+      <div class="friend-header-box">
+        <div>
+          <h3 class="friend-card-title">Ficha de: ${escapeHtml(data.client_name)}</h3>
+          ${data.client_phone ? `<div class="friend-card-phone">📱 Teléfono WhatsApp: <strong>${escapeHtml(data.client_phone)}</strong></div>` : ''}
+        </div>
+        <button id="btnDeleteFriendCard" class="btn btn-danger-outline" title="Eliminar ficha de amigo permanentemente">
+          🗑️ Eliminar Ficha
+        </button>
+      </div>
 
-      <h5 class="mt-3">Historial de Tratamientos Realizados:</h5>
+      <!-- OBSERVACIONES QUE PUSO EL AMIGO AL RESERVAR -->
+      <div class="client-observation-box">
+        <div class="client-observation-title">
+          <span>💬 Observaciones de Citas del Amigo:</span>
+        </div>
+        <div class="client-observation-text">
+          ${data.latestObservation ? `<em>"${escapeHtml(data.latestObservation)}"</em>` : '<span class="text-muted">El amigo no ha incluido observaciones especiales en sus reservas.</span>'}
+        </div>
+      </div>
+
+      <h5 class="mt-3">Historial de Citas Acumuladas (${(data.history || []).length}):</h5>
       <div class="friend-history-box">
-        ${historyItems || '<p class="text-muted">Sin citas previas completadas aún.</p>'}
+        ${historyItems || '<p class="text-muted">Sin citas previas aún.</p>'}
       </div>
 
       <div class="form-group mt-3">
-        <label for="friendNotesInput">Observaciones de Tintes y Productos Utilizados:</label>
+        <label for="friendNotesInput">Observaciones de Tintes y Fórmulas del Peluquero:</label>
         <textarea id="friendNotesInput" class="notes-textarea" placeholder="Ej. Tinte 7.1 con oxidante 20 volúmenes en raíz. Pelo seco, aplicar mascarilla de argán.">${escapeHtml(data.notes || '')}</textarea>
         <span class="field-hint">Anota aquí fórmulas de color, números de tinte y productos para recordar en su próxima visita.</span>
       </div>
 
       <div id="saveNotesFeedback" class="form-alert success-alert hidden">Observaciones guardadas con éxito</div>
-      <button id="btnSaveFriendNotes" class="btn btn-primary btn-block">Guardar Observaciones</button>
+      <div class="friend-footer-actions">
+        <button id="btnSaveFriendNotes" class="btn btn-primary btn-block">Guardar Fórmulas y Notas</button>
+      </div>
     `;
 
+    // Evento guardar observaciones del peluquero
     document.getElementById('btnSaveFriendNotes').addEventListener('click', async () => {
       const notes = document.getElementById('friendNotesInput').value;
       const feedback = document.getElementById('saveNotesFeedback');
 
       try {
-        const saveRes = await fetch(`/api/admin/friends/${encodeURIComponent(clientName)}/notes`, {
+        const saveRes = await fetch(`/api/admin/friends/${encodeURIComponent(data.id || lookupKey)}/notes`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -841,8 +916,32 @@ async function selectFriendCard(clientName) {
       }
     });
 
+    // Evento eliminar ficha con confirmación
+    document.getElementById('btnDeleteFriendCard').addEventListener('click', async () => {
+      const confirmDel = confirm(`¿Estás seguro de que quieres eliminar la ficha de "${data.client_name}"? Se borrarán sus fórmulas y notas guardadas.`);
+      if (!confirmDel) return;
+
+      try {
+        const delRes = await fetch(`/api/admin/friends/${encodeURIComponent(data.id || lookupKey)}`, {
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${state.adminToken}` }
+        });
+
+        if (!delRes.ok) throw new Error('No se pudo eliminar la ficha');
+
+        state.selectedFriendId = null;
+        state.selectedFriendName = null;
+        detailBox.className = 'friend-detail-card empty-state';
+        detailBox.innerHTML = '<p>Ficha eliminada correctamente. Selecciona otro amigo de la lista.</p>';
+        loadAdminFriends();
+      } catch (e) {
+        alert('Error al eliminar la ficha: ' + e.message);
+      }
+    });
+
   } catch (err) {
-    detailBox.innerHTML = '<div class="error-msg">Error al cargar la ficha del amigo</div>';
+    console.error('Error al cargar ficha:', err);
+    detailBox.innerHTML = '<div class="error-msg">Error al cargar la ficha del amigo: ' + escapeHtml(err.message) + '</div>';
   }
 }
 
@@ -1560,16 +1659,39 @@ function setupEventListeners() {
   document.getElementById('btnOpenAdmin').addEventListener('click', openAdminModal);
   document.getElementById('btnCloseAdmin').addEventListener('click', closeAdminModal);
 
+  const btnFilterPendingFuture = document.getElementById('btnFilterPendingFuture');
+  if (btnFilterPendingFuture) {
+    btnFilterPendingFuture.addEventListener('click', () => {
+      state.appointmentsFilterMode = 'pending_future';
+      const input = document.getElementById('filterAdminDate');
+      if (input) input.value = '';
+      loadAdminAppointments();
+    });
+  }
+
   document.getElementById('btnFilterToday').addEventListener('click', () => {
-    document.getElementById('filterAdminDate').value = formatDateToIso(new Date());
+    state.appointmentsFilterMode = 'today';
+    const input = document.getElementById('filterAdminDate');
+    if (input) input.value = formatDateToIso(new Date());
     loadAdminAppointments();
   });
 
   document.getElementById('btnFilterAll').addEventListener('click', () => {
-    document.getElementById('filterAdminDate').value = '';
+    state.appointmentsFilterMode = 'active_future';
+    const input = document.getElementById('filterAdminDate');
+    if (input) input.value = '';
     loadAdminAppointments();
   });
 
-  document.getElementById('filterAdminDate').addEventListener('change', loadAdminAppointments);
+  document.getElementById('filterAdminDate').addEventListener('change', () => {
+    const val = document.getElementById('filterAdminDate').value;
+    if (val) {
+      state.appointmentsFilterMode = 'date';
+    } else {
+      state.appointmentsFilterMode = 'pending_future';
+    }
+    loadAdminAppointments();
+  });
+
   document.getElementById('btnRefreshAppointments').addEventListener('click', loadAdminAppointments);
 }
