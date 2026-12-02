@@ -250,7 +250,8 @@ function initLocalDatabase() {
     CREATE INDEX IF NOT EXISTS idx_appointments_date_time ON appointments(date, time, status);
     CREATE TABLE IF NOT EXISTS friend_cards (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      client_name TEXT UNIQUE NOT NULL,
+      client_name TEXT NOT NULL,
+      client_phone TEXT DEFAULT '',
       notes TEXT DEFAULT '',
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
@@ -262,6 +263,21 @@ function initLocalDatabase() {
 
   try { localDb.exec('ALTER TABLE appointments ADD COLUMN duration INTEGER DEFAULT 45'); } catch (e) {}
   try { localDb.exec('ALTER TABLE appointments ADD COLUMN notes TEXT DEFAULT ""'); } catch (e) {}
+  try { localDb.exec('ALTER TABLE friend_cards ADD COLUMN client_phone TEXT DEFAULT ""'); } catch (e) {}
+  try { localDb.exec('CREATE INDEX IF NOT EXISTS idx_friend_cards_phone ON friend_cards(client_phone)'); } catch (e) {}
+
+  // Llenar teléfonos de amigos desde sus citas anteriores
+  try {
+    localDb.exec(`
+      UPDATE friend_cards 
+      SET client_phone = (
+        SELECT client_phone FROM appointments 
+        WHERE appointments.client_name = friend_cards.client_name 
+        ORDER BY date DESC LIMIT 1
+      ) 
+      WHERE client_phone IS NULL OR client_phone = '';
+    `);
+  } catch (e) {}
 
   const rows = localDb.prepare('SELECT key, value FROM config').all();
   for (const r of rows) {
@@ -320,11 +336,28 @@ async function initDatabase() {
   await db.exec(`
     CREATE TABLE IF NOT EXISTS friend_cards (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      client_name TEXT UNIQUE NOT NULL,
+      client_name TEXT NOT NULL,
+      client_phone TEXT DEFAULT '',
       notes TEXT DEFAULT '',
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
   `);
+
+  try { await db.exec('ALTER TABLE friend_cards ADD COLUMN client_phone TEXT DEFAULT ""'); } catch (e) {}
+  try { await db.exec('CREATE INDEX IF NOT EXISTS idx_friend_cards_phone ON friend_cards(client_phone)'); } catch (e) {}
+
+  // Llenar teléfonos de amigos desde sus citas si no los tienen
+  try {
+    await db.run(`
+      UPDATE friend_cards 
+      SET client_phone = (
+        SELECT client_phone FROM appointments 
+        WHERE appointments.client_name = friend_cards.client_name 
+        ORDER BY date DESC LIMIT 1
+      ) 
+      WHERE client_phone IS NULL OR client_phone = ''
+    `);
+  } catch (e) {}
 
   await db.exec(`
     CREATE TABLE IF NOT EXISTS blocked_days (

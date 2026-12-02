@@ -409,12 +409,27 @@ const server = http.createServer(async (req, res) => {
         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, datetime('now'), datetime('now'))
       `, [date, time, cleanName, cleanPhone, cleanService, duration, cleanNotes]);
 
-      // Ficha de amigo segura
-      await db.run(`
-        INSERT INTO friend_cards (client_name, notes, updated_at)
-        VALUES (?, '', datetime('now'))
-        ON CONFLICT(client_name) DO NOTHING
-      `, [cleanName]);
+      // Ficha de amigo inteligente acumulada por teléfono (evita duplicados)
+      let existingFriend = null;
+      if (cleanPhone) {
+        existingFriend = await db.get('SELECT id FROM friend_cards WHERE client_phone = ?', [cleanPhone]);
+      }
+      if (!existingFriend && cleanName) {
+        existingFriend = await db.get('SELECT id FROM friend_cards WHERE client_name = ?', [cleanName]);
+      }
+
+      if (existingFriend) {
+        await db.run(`
+          UPDATE friend_cards 
+          SET client_name = ?, client_phone = ?, updated_at = datetime('now') 
+          WHERE id = ?
+        `, [cleanName, cleanPhone, existingFriend.id]);
+      } else {
+        await db.run(`
+          INSERT INTO friend_cards (client_name, client_phone, notes, updated_at)
+          VALUES (?, ?, '', datetime('now'))
+        `, [cleanName, cleanPhone]);
+      }
 
       // Notificar en tiempo real con datos completos
       broadcastEvent('slot_update', { 
@@ -479,21 +494,37 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 6. Listado de citas de admin
+  // 6. Listado de citas de admin: Solo se muestran las de hoy y futuras, ocultándose siempre las pasadas
   if (pathname === '/api/admin/appointments' && method === 'GET') {
     const date = urlObj.searchParams.get('date');
-    let query = 'SELECT * FROM appointments ORDER BY date DESC, time ASC';
+    const filter = urlObj.searchParams.get('filter');
+    const todaySpain = getTodaySpain();
+
+    let query;
     let params = [];
 
     if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      query = 'SELECT * FROM appointments WHERE date = ? ORDER BY time ASC';
+      // Si se solicita una fecha pasada, ocultar devolviendo lista vacía
+      if (date < todaySpain) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ appointments: [], todaySpain }));
+      }
+      query = "SELECT * FROM appointments WHERE date = ? AND status = 'pending' ORDER BY time ASC";
       params = [date];
+    } else if (filter === 'active_future') {
+      // Opción para consultar también confirmadas de hoy y futuras (nunca pasadas)
+      query = "SELECT * FROM appointments WHERE status IN ('pending', 'confirmed') AND date >= ? ORDER BY date ASC, time ASC";
+      params = [todaySpain];
+    } else {
+      // Por defecto ('pending_future'): solo las pendientes en el día de hoy y futuras, ocultando pasadas
+      query = "SELECT * FROM appointments WHERE status = 'pending' AND date >= ? ORDER BY date ASC, time ASC";
+      params = [todaySpain];
     }
 
     try {
       const appointments = await db.all(query, params);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ appointments }));
+      return res.end(JSON.stringify({ appointments, todaySpain }));
     } catch (err) {
       console.error('Error al obtener citas:', err);
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -669,19 +700,29 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 10. Fichas de amigos
+  // 10. Fichas de amigos (acumuladas por teléfono y con observaciones del cliente)
   if (pathname === '/api/admin/friends' && method === 'GET') {
     try {
       const friends = await db.all(`
         SELECT 
+          fc.id,
           fc.client_name,
+          fc.client_phone,
           fc.notes,
           fc.updated_at,
           COUNT(a.id) as total_appointments,
-          MAX(a.date) as last_date
+          MAX(a.date) as last_date,
+          (
+            SELECT a2.notes 
+            FROM appointments a2 
+            WHERE ((a2.client_phone = fc.client_phone AND fc.client_phone != '') OR a2.client_name = fc.client_name)
+              AND a2.notes IS NOT NULL AND a2.notes != ''
+            ORDER BY a2.date DESC, a2.time DESC 
+            LIMIT 1
+          ) as last_client_observation
         FROM friend_cards fc
-        LEFT JOIN appointments a ON fc.client_name = a.client_name AND a.status = 'confirmed'
-        GROUP BY fc.client_name
+        LEFT JOIN appointments a ON ((a.client_phone = fc.client_phone AND fc.client_phone != '') OR a.client_name = fc.client_name)
+        GROUP BY fc.id
         ORDER BY last_date DESC, fc.client_name ASC
       `);
 
@@ -694,23 +735,42 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Detalle de ficha: historial de citas acumuladas por teléfono y última observación
   if (pathname.startsWith('/api/admin/friends/') && !pathname.endsWith('/notes') && method === 'GET') {
-    const rawName = pathname.replace('/api/admin/friends/', '');
-    const clientName = decodeURIComponent(rawName);
+    const rawParam = pathname.replace('/api/admin/friends/', '');
+    const clientParam = decodeURIComponent(rawParam);
 
     try {
-      const friend = await db.get('SELECT * FROM friend_cards WHERE client_name = ?', [clientName]);
+      let friend = null;
+      if (/^\d+$/.test(clientParam)) {
+        friend = await db.get('SELECT * FROM friend_cards WHERE id = ?', [parseInt(clientParam, 10)]);
+      }
+      if (!friend) {
+        friend = await db.get('SELECT * FROM friend_cards WHERE client_name = ? OR client_phone = ?', [clientParam, clientParam]);
+      }
+
+      if (!friend) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Ficha de amigo no encontrada' }));
+      }
+
+      // Historial acumulado por teléfono para evitar duplicados
       const history = await db.all(`
-        SELECT id, date, time, service, status, created_at 
+        SELECT id, date, time, service, status, duration, notes, client_name, client_phone, created_at 
         FROM appointments 
-        WHERE client_name = ?
+        WHERE (client_phone = ? AND client_phone != '') OR (client_name = ?)
         ORDER BY date DESC, time DESC
-      `, [clientName]);
+      `, [friend.client_phone || '', friend.client_name]);
+
+      const latestObservation = history.find(h => h.notes && h.notes.trim())?.notes || '';
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({
-        client_name: clientName,
-        notes: friend ? friend.notes : '',
+        id: friend.id,
+        client_name: friend.client_name,
+        client_phone: friend.client_phone || '',
+        notes: friend.notes || '',
+        latestObservation,
         history
       }));
     } catch (err) {
@@ -720,19 +780,20 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Guardar notas técnicas del peluquero
   if (pathname.startsWith('/api/admin/friends/') && pathname.endsWith('/notes') && method === 'POST') {
     try {
       const parts = pathname.split('/');
-      const rawName = parts[parts.length - 2];
-      const clientName = decodeURIComponent(rawName);
+      const rawParam = parts[parts.length - 2];
+      const clientParam = decodeURIComponent(rawParam);
       const { notes } = await parseJsonBody(req);
       const cleanNotes = String(notes || '').replace(/[<>]/g, '').substring(0, 3000);
 
-      await db.run(`
-        INSERT INTO friend_cards (client_name, notes, updated_at)
-        VALUES (?, ?, datetime('now'))
-        ON CONFLICT(client_name) DO UPDATE SET notes = excluded.notes, updated_at = datetime('now')
-      `, [clientName, cleanNotes]);
+      if (/^\d+$/.test(clientParam)) {
+        await db.run(`UPDATE friend_cards SET notes = ?, updated_at = datetime('now') WHERE id = ?`, [cleanNotes, parseInt(clientParam, 10)]);
+      } else {
+        await db.run(`UPDATE friend_cards SET notes = ?, updated_at = datetime('now') WHERE client_name = ? OR client_phone = ?`, [cleanNotes, clientParam, clientParam]);
+      }
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ success: true, message: 'Ficha actualizada' }));
@@ -740,6 +801,28 @@ const server = http.createServer(async (req, res) => {
       console.error('Error al guardar notas de amigo:', err);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: 'Error al guardar ficha' }));
+    }
+  }
+
+  // Eliminar ficha de amigo
+  if (pathname.startsWith('/api/admin/friends/') && method === 'DELETE') {
+    try {
+      const parts = pathname.split('/');
+      const rawParam = parts[parts.length - 1];
+      const clientParam = decodeURIComponent(rawParam);
+
+      if (/^\d+$/.test(clientParam)) {
+        await db.run('DELETE FROM friend_cards WHERE id = ?', [parseInt(clientParam, 10)]);
+      } else {
+        await db.run('DELETE FROM friend_cards WHERE client_name = ? OR client_phone = ?', [clientParam, clientParam]);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: true, message: 'Ficha eliminada correctamente' }));
+    } catch (err) {
+      console.error('Error al eliminar ficha de amigo:', err);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Error al eliminar ficha' }));
     }
   }
 
@@ -818,10 +901,11 @@ const server = http.createServer(async (req, res) => {
         batchStatements.push({ sql: 'DELETE FROM friend_cards', args: [] });
         for (const f of body.friend_cards) {
           batchStatements.push({
-            sql: `INSERT INTO friend_cards (id, client_name, notes, updated_at) VALUES (?, ?, ?, ?)`,
+            sql: `INSERT INTO friend_cards (id, client_name, client_phone, notes, updated_at) VALUES (?, ?, ?, ?, ?)`,
             args: [
               f.id || null,
               f.client_name,
+              f.client_phone || '',
               f.notes || '',
               f.updated_at || new Date().toISOString()
             ]
