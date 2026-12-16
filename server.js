@@ -2,12 +2,57 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const webpush = require('web-push');
 
 // Módulo de Base de Datos Turso (Persistencia permanente en la nube)
 const { db, initDatabase, getConfig, setConfig, getServicesNormalized } = require('./db_turso.js');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
+
+// Configuración de Web Push (Notificaciones Push en segundo plano para el móvil del peluquero)
+function getConfiguredWebPush() {
+  const publicKey = getConfig('vapid_public_key');
+  const privateKey = getConfig('vapid_private_key');
+  if (!publicKey || !privateKey) return null;
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT || 'mailto:contacto@peluqueria-citas.com',
+    publicKey,
+    privateKey
+  );
+  return { publicKey };
+}
+
+async function sendAdminPushNotification(payload) {
+  const configured = getConfiguredWebPush();
+  if (!configured) return { sent: 0, total: 0 };
+
+  const subs = await db.all('SELECT id, endpoint, p256dh, auth FROM push_subscriptions');
+  if (!subs || subs.length === 0) return { sent: 0, total: 0 };
+
+  const jsonPayload = JSON.stringify(payload);
+  let sent = 0;
+
+  await Promise.allSettled(subs.map(async (sub) => {
+    const pushSub = {
+      endpoint: sub.endpoint,
+      keys: { p256dh: sub.p256dh, auth: sub.auth }
+    };
+    try {
+      await webpush.sendNotification(pushSub, jsonPayload, { TTL: 86400, urgency: 'high' });
+      sent++;
+    } catch (err) {
+      if (err.statusCode === 404 || err.statusCode === 410) {
+        // Suscripción caducada o eliminada en el móvil -> limpiar automáticamente
+        await db.run('DELETE FROM push_subscriptions WHERE id = ?', [sub.id]).catch(() => {});
+      } else {
+        console.warn('Error enviando Web Push a dispositivo:', err.statusCode || err.message);
+      }
+    }
+  }));
+
+  return { sent, total: subs.length };
+}
 
 // ========================================================
 // SISTEMA DE SEGURIDAD DEFENSIVA Y PROTECCIÓN
@@ -431,8 +476,9 @@ const server = http.createServer(async (req, res) => {
         `, [cleanName, cleanPhone]);
       }
 
-      // Notificar en tiempo real con datos completos
+      // Notificar en tiempo real (SSE con app abierta)
       broadcastEvent('slot_update', { 
+        appointmentId: info.lastInsertRowid,
         date, 
         time, 
         status: 'pending',
@@ -442,6 +488,20 @@ const server = http.createServer(async (req, res) => {
         service: cleanService,
         notes: cleanNotes
       });
+
+      // Enviar Notificación Push en segundo plano a los móviles del peluquero vinculados
+      const notesSnippet = cleanNotes ? ` ("${cleanNotes.slice(0, 60)}")` : '';
+      sendAdminPushNotification({
+        title: '💈 Nueva petición de cita por aprobar',
+        body: `${cleanName} solicita ${cleanService} el ${date} a las ${time} h.${notesSnippet}`,
+        appointmentId: info.lastInsertRowid,
+        date,
+        time,
+        client_name: cleanName,
+        service: cleanService,
+        url: '/#admin',
+        tag: `cita-peluqueria-${info.lastInsertRowid}`
+      }).catch(err => console.warn('Push dispatch error:', err.message));
 
       res.writeHead(201, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({
@@ -823,6 +883,97 @@ const server = http.createServer(async (req, res) => {
       console.error('Error al eliminar ficha de amigo:', err);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: 'Error al eliminar ficha' }));
+    }
+  }
+
+  // 10B. NOTIFICACIONES WEB PUSH PRIVADAS DEL PELUQUERO
+  if (pathname === '/api/admin/push/vapid-public-key' && method === 'GET') {
+    const publicKey = getConfig('vapid_public_key');
+    if (!publicKey) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Clave VAPID no disponible' }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ publicKey }));
+  }
+
+  if (pathname === '/api/admin/push/status' && method === 'GET') {
+    try {
+      const endpoint = urlObj.searchParams.get('endpoint') || '';
+      const rows = await db.all('SELECT id, endpoint, device_label, updated_at FROM push_subscriptions ORDER BY updated_at DESC');
+      const isCurrentSubscribed = endpoint ? rows.some(r => r.endpoint === endpoint) : false;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        count: rows.length,
+        isCurrentSubscribed,
+        devices: rows.map(r => ({ id: r.id, label: r.device_label || 'Móvil Peluquero', updated_at: r.updated_at }))
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Error al consultar suscripciones' }));
+    }
+  }
+
+  if (pathname === '/api/admin/push/subscribe' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const sub = body && body.subscription;
+      const deviceLabel = String(body && body.deviceLabel ? body.deviceLabel : 'Móvil Peluquero').replace(/[<>]/g, '').substring(0, 80);
+
+      if (!sub || !sub.endpoint || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Suscripción push inválida' }));
+      }
+
+      await db.run(`
+        INSERT INTO push_subscriptions (endpoint, p256dh, auth, device_label, created_at, updated_at)
+        VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
+        ON CONFLICT(endpoint) DO UPDATE SET 
+          p256dh = excluded.p256dh,
+          auth = excluded.auth,
+          device_label = excluded.device_label,
+          updated_at = datetime('now')
+      `, [String(sub.endpoint), String(sub.keys.p256dh), String(sub.keys.auth), deviceLabel]);
+
+      const countRow = await db.get('SELECT COUNT(*) as total FROM push_subscriptions');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: true, count: countRow ? countRow.total : 1 }));
+    } catch (err) {
+      console.error('Error guardando suscripción push:', err);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Error al vincular dispositivo' }));
+    }
+  }
+
+  if (pathname === '/api/admin/push/unsubscribe' && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const endpoint = body && body.endpoint ? String(body.endpoint) : '';
+      if (endpoint) {
+        await db.run('DELETE FROM push_subscriptions WHERE endpoint = ?', [endpoint]);
+      }
+      const countRow = await db.get('SELECT COUNT(*) as total FROM push_subscriptions');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: true, count: countRow ? countRow.total : 0 }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Error al desvincular dispositivo' }));
+    }
+  }
+
+  if (pathname === '/api/admin/push/test' && method === 'POST') {
+    try {
+      const result = await sendAdminPushNotification({
+        title: '💈 Prueba de aviso de Peluquería',
+        body: '¡Alertas activas! Así te avisará el móvil cuando recibas una petición de servicio.',
+        url: '/#admin',
+        tag: `cita-prueba-${Date.now()}`
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: true, ...result }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Error al enviar notificación de prueba' }));
     }
   }
 

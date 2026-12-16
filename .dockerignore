@@ -1,0 +1,7 @@
+node_modules
+.git
+.gemini
+*.log
+.vscode
+peluqueria.db-shm
+peluqueria.db-wal

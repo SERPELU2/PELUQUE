@@ -259,6 +259,15 @@ function initLocalDatabase() {
       date TEXT PRIMARY KEY,
       reason TEXT DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint TEXT UNIQUE NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      device_label TEXT DEFAULT '',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
   `);
 
   try { localDb.exec('ALTER TABLE appointments ADD COLUMN duration INTEGER DEFAULT 45'); } catch (e) {}
@@ -285,6 +294,26 @@ function initLocalDatabase() {
   }
 }
 
+async function ensureVapidKeys() {
+  const pub = process.env.VAPID_PUBLIC_KEY || getConfig('vapid_public_key');
+  const priv = process.env.VAPID_PRIVATE_KEY || getConfig('vapid_private_key');
+  if (pub && priv) {
+    if (!getConfig('vapid_public_key')) await setConfig('vapid_public_key', pub);
+    if (!getConfig('vapid_private_key')) await setConfig('vapid_private_key', priv);
+    return;
+  }
+
+  try {
+    const webpush = require('web-push');
+    const keys = webpush.generateVAPIDKeys();
+    await setConfig('vapid_public_key', keys.publicKey);
+    await setConfig('vapid_private_key', keys.privateKey);
+    console.log('🔐 Claves VAPID de notificaciones Push generadas y guardadas.');
+  } catch (e) {
+    console.warn('⚠️ No se pudieron generar claves VAPID:', e.message);
+  }
+}
+
 // Inicialización de esquema y carga de caché
 async function initDatabase() {
   console.log('📡 Conectando a base de datos persistente Turso en:', TURSO_URL);
@@ -301,6 +330,7 @@ async function initDatabase() {
     console.warn('🔄 Activando modo de respaldo SQLite local (peluqueria.db)...');
     useLocalFallback = true;
     initLocalDatabase();
+    await ensureVapidKeys();
     console.log(`✅ Base de datos local lista. (${configCache.size} parámetros en caché)`);
     return;
   }
@@ -366,6 +396,18 @@ async function initDatabase() {
     )
   `);
 
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint TEXT UNIQUE NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      device_label TEXT DEFAULT '',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
   // 2. Cargar configuraciones en memoria o insertar valores por defecto
   const rows = await db.all('SELECT key, value FROM config');
   if (rows.length === 0) {
@@ -399,6 +441,8 @@ async function initDatabase() {
       configCache.set(r.key, r.value);
     }
   }
+
+  await ensureVapidKeys();
 
   console.log(`✅ Base de datos Turso lista y conectada. (${configCache.size} parámetros en caché)`);
 }
