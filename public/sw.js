@@ -1,4 +1,4 @@
-// Service Worker para Notificaciones Push de la Peluquería
+// Service Worker para Aplicación Instalable y Notificaciones Push del Peluquero
 self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
@@ -13,34 +13,54 @@ self.addEventListener('push', (event) => {
     try {
       data = event.data.json();
     } catch (e) {
-      data = { title: 'Peluquería Citas', body: event.data.text() };
+      data = { title: '💈 Nueva petición de cita por aprobar', body: event.data.text() };
     }
   }
 
-  const title = data.title || '💈 ¡Nueva cita por confirmar!';
+  const title = data.title || '💈 Nueva petición de cita por aprobar';
   const options = {
-    body: data.body || 'Un amigo ha solicitado cita en tu calendario.',
-    icon: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="%23B8860B"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>',
-    vibrate: [200, 100, 200, 100, 200],
-    tag: 'cita-peluqueria',
+    body: data.body || 'Un amigo ha solicitado una cita en tu peluquería.',
+    icon: '/icon-192.png',
+    badge: '/badge-96.png',
+    vibrate: [250, 100, 250, 100, 250],
+    tag: data.tag || 'cita-peluqueria',
     renotify: true,
-    data: { url: '/' }
+    requireInteraction: true,
+    data: {
+      url: data.url || '/#admin',
+      appointmentId: data.appointmentId || null
+    },
+    actions: [
+      { action: 'open_admin', title: '📅 Revisar y Aprobar' }
+    ]
   };
 
-  event.waitUntil(self.registration.showNotification(title, options));
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(title, options),
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+        for (const client of clientList) {
+          client.postMessage({ type: 'PUSH_RECEIVED', payload: data });
+        }
+      })
+    ])
+  );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/#admin';
+
   event.waitUntil(
-    clients.matchAll({ type: 'window' }).then((clientList) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if ('focus' in client) {
+          client.postMessage({ type: 'OPEN_ADMIN_TAB' });
           return client.focus();
         }
       }
-      if (clients.openWindow) {
-        return clients.openWindow('/');
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
       }
     })
   );

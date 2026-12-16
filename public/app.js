@@ -10,8 +10,11 @@ const state = {
   activeAdminTab: 'tabAppointments',
   appointmentsFilterMode: 'pending_future',
   selectedFriendId: null,
-  selectedFriendName: null
+  selectedFriendName: null,
+  isPushSubscribedOnServer: false
 };
+
+const notifiedAppointmentIds = new Set();
 
 // Utilidad de seguridad contra XSS (Cross-Site Scripting)
 function escapeHtml(str) {
@@ -63,6 +66,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (state.adminToken) {
     document.getElementById('adminLoginView').classList.add('hidden');
     document.getElementById('adminDashboardView').classList.remove('hidden');
+  }
+
+  // Si se abre desde una notificación Push (/#admin) o con sesión admin en la app instalada
+  if (window.location.hash === '#admin' || (isInStandaloneMode() && state.adminToken)) {
+    openAdminModal();
   }
 });
 
@@ -309,16 +317,21 @@ function initRealtimeEvents() {
         loadAdminAppointments();
       }
 
-      if (data.status === 'pending') {
-        playChimeSound();
-        if (state.adminToken) {
-          const clientName = data.client_name || 'Un amigo';
-          const srvName = data.service || 'Cita';
-          const duration = data.duration ? ` (${data.duration} min)` : '';
-          triggerPushNotification(
-            '💈 ¡Nueva cita por confirmar!',
-            `${clientName} ha solicitado ${srvName}${duration} el ${data.date} a las ${data.time} h.`
-          );
+      if (data.status === 'pending' && state.adminToken) {
+        const appKey = data.appointmentId || `${data.date}_${data.time}`;
+        if (!notifiedAppointmentIds.has(appKey)) {
+          notifiedAppointmentIds.add(appKey);
+          playChimeSound();
+          if (!state.isPushSubscribedOnServer) {
+            const clientName = data.client_name || 'Un amigo';
+            const srvName = data.service || 'Cita';
+            const duration = data.duration ? ` (${data.duration} min)` : '';
+            triggerPushNotification(
+              '💈 ¡Nueva cita por aprobar!',
+              `${clientName} ha solicitado ${srvName}${duration} el ${data.date} a las ${data.time} h.`,
+              `cita-peluqueria-${appKey}`
+            );
+          }
         }
       }
     });
@@ -472,6 +485,7 @@ function openAdminModal() {
     document.getElementById('adminLoginView').classList.add('hidden');
     document.getElementById('adminDashboardView').classList.remove('hidden');
     loadActiveAdminTab();
+    syncAdminPushStatus();
   } else {
     document.getElementById('adminLoginView').classList.remove('hidden');
     document.getElementById('adminDashboardView').classList.add('hidden');
@@ -519,6 +533,7 @@ document.getElementById('adminLoginForm').addEventListener('submit', async (e) =
     document.getElementById('adminDashboardView').classList.remove('hidden');
 
     loadActiveAdminTab();
+    syncAdminPushStatus();
 
   } catch (err) {
     errorEl.textContent = err.message;
@@ -1126,6 +1141,8 @@ async function loadAdminSettings() {
       chk.checked = days.includes(Number(chk.value));
     });
 
+    await refreshPushDevicesCard();
+
   } catch (err) {
     console.error('Error cargando configuración:', err);
   }
@@ -1327,9 +1344,10 @@ document.getElementById('btnRestoreBackup').addEventListener('click', async () =
 });
 
 // ========================================================
-// LISTENERS GENERALES Y NOTIFICACIONES PUSH
+// LISTENERS GENERALES Y NOTIFICACIONES WEB PUSH REALES
 // ========================================================
 let swRegistration = null;
+let sharedAudioCtx = null;
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js')
@@ -1337,6 +1355,58 @@ if ('serviceWorker' in navigator) {
       swRegistration = reg;
     })
     .catch(err => console.warn('SW error:', err));
+
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    const msg = event.data || {};
+    if (msg.type === 'PUSH_RECEIVED' && msg.payload) {
+      const appKey = msg.payload.appointmentId || `${msg.payload.date || ''}_${msg.payload.time || ''}`;
+      if (!appKey || !notifiedAppointmentIds.has(appKey)) {
+        if (appKey) notifiedAppointmentIds.add(appKey);
+        playChimeSound();
+      }
+      if (state.adminToken && !document.getElementById('adminModal').classList.contains('hidden')) {
+        loadAdminAppointments();
+      }
+    } else if (msg.type === 'OPEN_ADMIN_TAB') {
+      openAdminModal();
+      const btnTab = document.querySelector('.tab-btn[data-tab="tabAppointments"]');
+      if (btnTab) btnTab.click();
+    }
+  });
+}
+
+function unlockAudioContext() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  } catch (e) {
+    return null;
+  }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function getDeviceLabel() {
+  const ua = navigator.userAgent || '';
+  if (/iphone|ipad|ipod/i.test(ua)) return 'iPhone / iPad';
+  if (/android/i.test(ua)) return 'Móvil Android';
+  return 'Navegador Web';
 }
 
 function updatePushButtonUI() {
@@ -1350,10 +1420,14 @@ function updatePushButtonUI() {
     return;
   }
 
-  if (Notification.permission === 'granted') {
+  if (Notification.permission === 'granted' && state.isPushSubscribedOnServer) {
     btn.classList.add('active');
     icon.textContent = '🔔';
     text.textContent = 'Avisos Activos';
+  } else if (Notification.permission === 'granted') {
+    btn.classList.add('active');
+    icon.textContent = '🔔';
+    text.textContent = 'Avisos Locales';
   } else if (Notification.permission === 'denied') {
     btn.classList.remove('active');
     icon.textContent = '🔕';
@@ -1361,15 +1435,211 @@ function updatePushButtonUI() {
   } else {
     btn.classList.remove('active');
     icon.textContent = '🔔';
-    text.textContent = 'Avisos Móvil';
+    text.textContent = 'Activar Avisos';
+  }
+}
+
+function updateIosPushBanner() {
+  const banner = document.getElementById('iosPushBanner');
+  if (!banner) return;
+
+  const isStandalone = isInStandaloneMode();
+  const hasPerm = 'Notification' in window && Notification.permission === 'granted';
+  const pendingIos = localStorage.getItem('pelu_pending_ios_push') === '1';
+
+  if (state.adminToken && 'Notification' in window && !hasPerm && (isStandalone || pendingIos) && Notification.permission !== 'denied') {
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
+async function subscribeDeviceToAdminPush(showTestFeedback = false) {
+  if (!state.adminToken) return false;
+  if (!('Notification' in window)) return false;
+
+  unlockAudioContext();
+
+  let perm = Notification.permission;
+  if (perm === 'default') {
+    perm = await Notification.requestPermission();
+  }
+  updatePushButtonUI();
+  updateIosPushBanner();
+
+  if (perm !== 'granted') {
+    return false;
+  }
+
+  localStorage.removeItem('pelu_pending_ios_push');
+
+  // Suscripción Push real con Service Worker + VAPID
+  if ('serviceWorker' in navigator && 'PushManager' in window) {
+    try {
+      const reg = swRegistration || await navigator.serviceWorker.ready;
+      swRegistration = reg;
+
+      const keyRes = await fetch('/api/admin/push/vapid-public-key', {
+        headers: { 'Authorization': `Bearer ${state.adminToken}` }
+      });
+      if (keyRes.ok) {
+        const { publicKey } = await keyRes.json();
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(publicKey)
+          });
+        }
+
+        const saveRes = await fetch('/api/admin/push/subscribe', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${state.adminToken}`
+          },
+          body: JSON.stringify({
+            subscription: sub.toJSON ? sub.toJSON() : sub,
+            deviceLabel: `${getDeviceLabel()}${isInStandaloneMode() ? ' (App)' : ''}`
+          })
+        });
+
+        if (saveRes.ok) {
+          state.isPushSubscribedOnServer = true;
+          updatePushButtonUI();
+          await refreshPushDevicesCard();
+
+          if (showTestFeedback) {
+            playChimeSound();
+            await fetch('/api/admin/push/test', {
+              method: 'POST',
+              headers: { 'Authorization': `Bearer ${state.adminToken}` }
+            });
+          }
+          return true;
+        }
+      }
+    } catch (err) {
+      console.warn('Error configurando Web Push:', err);
+    }
+  }
+
+  if (showTestFeedback) {
+    playChimeSound();
+    triggerPushNotification('💈 ¡Avisos activados!', 'Este dispositivo avisará cuando llegue una cita mientras la app esté abierta.');
+  }
+  return true;
+}
+
+async function syncAdminPushStatus() {
+  if (!state.adminToken) return;
+  updatePushButtonUI();
+  updateIosPushBanner();
+
+  if ('serviceWorker' in navigator && 'PushManager' in window) {
+    try {
+      const reg = swRegistration || await navigator.serviceWorker.ready;
+      swRegistration = reg;
+      const sub = await reg.pushManager.getSubscription();
+
+      // Si ya tiene permiso concedido y todavía no estaba suscrito, registrarlo automáticamente
+      if (!sub && 'Notification' in window && Notification.permission === 'granted') {
+        await subscribeDeviceToAdminPush(false);
+        return;
+      }
+
+      const endpoint = sub ? sub.endpoint : '';
+      const statusRes = await fetch(`/api/admin/push/status?endpoint=${encodeURIComponent(endpoint)}`, {
+        headers: { 'Authorization': `Bearer ${state.adminToken}` }
+      });
+
+      if (statusRes.ok) {
+        const data = await statusRes.json();
+        state.isPushSubscribedOnServer = Boolean(data.isCurrentSubscribed);
+        // Si tenía suscripción en navegador pero no constaba en servidor (ej. cambio de BD), re-sincronizar
+        if (sub && !data.isCurrentSubscribed) {
+          await subscribeDeviceToAdminPush(false);
+        } else {
+          updatePushButtonUI();
+          renderPushDevicesSummary(data);
+        }
+      }
+    } catch (e) {
+      console.warn('Error verificando estado Push:', e);
+    }
+  }
+}
+
+function renderPushDevicesSummary(data) {
+  const summary = document.getElementById('pushDevicesSummary');
+  const btnUnlink = document.getElementById('btnUnlinkPushDevice');
+  if (!summary) return;
+
+  const count = data && typeof data.count === 'number' ? data.count : 0;
+  const currentActive = Boolean(data && data.isCurrentSubscribed);
+
+  if (currentActive) {
+    summary.textContent = `✅ Este móvil está vinculado y recibirá alertas emergentes incluso con la app cerrada. (${count} dispositivo${count === 1 ? '' : 's'} activo${count === 1 ? '' : 's'}).`;
+    if (btnUnlink) btnUnlink.classList.remove('hidden');
+  } else {
+    summary.textContent = `ℹ️ Este dispositivo aún no está vinculado al servicio Push en segundo plano. (${count} dispositivo${count === 1 ? '' : 's'} vinculado${count === 1 ? '' : 's'}).`;
+    if (btnUnlink) btnUnlink.classList.add('hidden');
+  }
+}
+
+async function refreshPushDevicesCard() {
+  if (!state.adminToken) return;
+  try {
+    let endpoint = '';
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      const reg = swRegistration || await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      endpoint = sub ? sub.endpoint : '';
+    }
+    const res = await fetch(`/api/admin/push/status?endpoint=${encodeURIComponent(endpoint)}`, {
+      headers: { 'Authorization': `Bearer ${state.adminToken}` }
+    });
+    if (res.ok) {
+      const data = await res.json();
+      state.isPushSubscribedOnServer = Boolean(data.isCurrentSubscribed);
+      updatePushButtonUI();
+      renderPushDevicesSummary(data);
+    }
+  } catch (e) {}
+}
+
+async function unlinkCurrentPushDevice() {
+  if (!state.adminToken) return;
+  try {
+    let endpoint = '';
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      const reg = swRegistration || await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        endpoint = sub.endpoint;
+        await sub.unsubscribe();
+      }
+    }
+    await fetch('/api/admin/push/unsubscribe', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${state.adminToken}`
+      },
+      body: JSON.stringify({ endpoint })
+    });
+    state.isPushSubscribedOnServer = false;
+    updatePushButtonUI();
+    await refreshPushDevicesCard();
+  } catch (e) {
+    alert('Error al desvincular móvil: ' + e.message);
   }
 }
 
 function playChimeSound() {
   try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = unlockAudioContext();
+    if (!ctx) return;
     const now = ctx.currentTime;
     
     // Generar un timbre agradable de 2 tonos (ding-dong tipo campana de peluquería)
@@ -1377,7 +1647,7 @@ function playChimeSound() {
     const gain1 = ctx.createGain();
     osc1.type = 'sine';
     osc1.frequency.setValueAtTime(587.33, now);
-    gain1.gain.setValueAtTime(0.3, now);
+    gain1.gain.setValueAtTime(0.35, now);
     gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
     osc1.connect(gain1);
     gain1.connect(ctx.destination);
@@ -1388,7 +1658,7 @@ function playChimeSound() {
     const gain2 = ctx.createGain();
     osc2.type = 'sine';
     osc2.frequency.setValueAtTime(880.00, now + 0.15);
-    gain2.gain.setValueAtTime(0.3, now + 0.15);
+    gain2.gain.setValueAtTime(0.35, now + 0.15);
     gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
     osc2.connect(gain2);
     gain2.connect(ctx.destination);
@@ -1399,15 +1669,18 @@ function playChimeSound() {
   }
 }
 
-function triggerPushNotification(title, body) {
+function triggerPushNotification(title, body, tag = 'cita-peluqueria') {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
 
   const options = {
     body,
-    icon: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="%23B8860B"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>',
-    badge: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="%23B8860B"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>',
-    vibrate: [200, 100, 200, 100, 200],
-    tag: 'cita-peluqueria'
+    icon: '/icon-192.png',
+    badge: '/badge-96.png',
+    vibrate: [250, 100, 250, 100, 250],
+    tag,
+    renotify: true,
+    requireInteraction: true,
+    data: { url: '/#admin' }
   };
 
   if (swRegistration && swRegistration.showNotification) {
@@ -1462,26 +1735,40 @@ function updateInstallButtonState() {
   }
 }
 
-function handleInstallAppClick() {
+async function handleInstallAppClick() {
+  unlockAudioContext();
+
   if (isInStandaloneMode()) {
-    alert('¡La aplicación de peluquería ya está instalada y funcionando en tu pantalla de inicio!');
+    const ok = await subscribeDeviceToAdminPush(true);
+    if (!ok) {
+      alert('La aplicación ya está instalada en tu pantalla. Revisa los permisos de notificaciones en los ajustes del móvil si quieres recibir alertas emergentes.');
+    }
     return;
   }
 
   // 1. Android / Chrome / Edge (con diálogo nativo de instalación)
   if (deferredInstallPrompt) {
     deferredInstallPrompt.prompt();
-    deferredInstallPrompt.userChoice.then((choiceResult) => {
-      if (choiceResult.outcome === 'accepted') {
-        console.log('Instalación aceptada por el usuario');
-      }
-      deferredInstallPrompt = null;
-      updateInstallButtonState();
-    });
+    const choiceResult = await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    updateInstallButtonState();
+
+    if (choiceResult && choiceResult.outcome === 'accepted') {
+      console.log('Instalación aceptada por el usuario');
+      await subscribeDeviceToAdminPush(true);
+    }
     return;
   }
 
-  // 2. iOS (Safari en iPhone / iPad) o navegadores sin prompt automático: mostrar guía visual paso a paso
+  // 2. iOS (Safari en iPhone / iPad): marcar activación automática de avisos al abrir desde el icono
+  if (isIosDevice()) {
+    localStorage.setItem('pelu_pending_ios_push', '1');
+    showInstallGuideModal();
+    return;
+  }
+
+  // 3. Otros navegadores sin prompt nativo: vincular avisos y mostrar guía de acceso directo
+  await subscribeDeviceToAdminPush(true);
   showInstallGuideModal();
 }
 
@@ -1492,7 +1779,7 @@ function showInstallGuideModal() {
   if (!modal || !body) return;
 
   if (isIosDevice()) {
-    title.textContent = 'Instalar en tu iPhone / iPad';
+    title.textContent = 'Instalar y Activar Avisos en iPhone';
     body.innerHTML = `
       <div class="install-step-card">
         <div class="install-step-num">1</div>
@@ -1509,7 +1796,13 @@ function showInstallGuideModal() {
       <div class="install-step-card">
         <div class="install-step-num">3</div>
         <div class="install-step-text">
-          Pulsa en <strong>"Añadir"</strong> arriba a la derecha. ¡Listo! Ya tendrás el icono de <strong>Peluquería</strong> en tu pantalla de inicio como una app nativa.
+          Pulsa <strong>"Añadir"</strong> arriba a la derecha y abre la app desde el nuevo icono de tu pantalla.
+        </div>
+      </div>
+      <div class="install-step-card">
+        <div class="install-step-num">4</div>
+        <div class="install-step-text">
+          Dentro del panel del peluquero, pulsa <strong>"Activar ahora"</strong> en el aviso dorado para recibir sonido y notificaciones de nuevas citas en tu iPhone.
         </div>
       </div>
     `;
@@ -1531,7 +1824,7 @@ function showInstallGuideModal() {
       <div class="install-step-card">
         <div class="install-step-num">3</div>
         <div class="install-step-text">
-          Confirma pulsando <strong>"Instalar"</strong>. Se creará el icono de Peluquería en tu pantalla con acceso directo.
+          Confirma pulsando <strong>"Instalar"</strong>. Se creará el icono de Peluquería en tu pantalla y recibirás alertas emergentes ante cada petición de cita.
         </div>
       </div>
     `;
@@ -1603,22 +1896,66 @@ function setupEventListeners() {
         alert('Este navegador no admite notificaciones del sistema.');
         return;
       }
-      if (Notification.permission === 'granted') {
-        playChimeSound();
-        triggerPushNotification('💈 Avisos configurados', 'Recibirás avisos en este móvil cuando haya citas por confirmar.');
+      if (Notification.permission === 'denied') {
+        alert('Las notificaciones están bloqueadas en este dispositivo. Actívalas en los ajustes del navegador o de la app.');
         return;
       }
       try {
-        const perm = await Notification.requestPermission();
-        updatePushButtonUI();
-        if (perm === 'granted') {
-          playChimeSound();
-          triggerPushNotification('💈 ¡Avisos activados con éxito!', 'Te avisaremos al instante en tu móvil cada vez que un amigo solicite cita.');
-        } else {
-          alert('Para recibir avisos en el móvil, autoriza los permisos de notificación en los ajustes de tu navegador.');
+        const ok = await subscribeDeviceToAdminPush(true);
+        if (!ok) {
+          alert('Para recibir avisos en el móvil, autoriza los permisos de notificación cuando el sistema te lo pregunte.');
         }
       } catch (err) {
         console.warn('Error solicitando permisos:', err);
+      }
+    });
+  }
+
+  // Banner rápido para completar avisos en iOS tras instalar en pantalla de inicio
+  const btnActivateIosPush = document.getElementById('btnActivateIosPush');
+  if (btnActivateIosPush) {
+    btnActivateIosPush.addEventListener('click', async () => {
+      const ok = await subscribeDeviceToAdminPush(true);
+      if (!ok) {
+        alert('Para recibir alertas en tu iPhone, permite las notificaciones cuando aparezca el aviso del sistema.');
+      }
+    });
+  }
+
+  // Botones de gestión de dispositivos Push dentro de Configuración
+  const btnTestPushAlert = document.getElementById('btnTestPushAlert');
+  if (btnTestPushAlert) {
+    btnTestPushAlert.addEventListener('click', async () => {
+      const feedback = document.getElementById('pushActionFeedback');
+      unlockAudioContext();
+      playChimeSound();
+      try {
+        const ok = await subscribeDeviceToAdminPush(true);
+        if (feedback) {
+          feedback.textContent = ok
+            ? '✅ Alerta de prueba enviada. Deberías escuchar el timbre y ver la notificación emergente.'
+            : '⚠️ No se pudieron activar las notificaciones. Revisa los permisos del navegador.';
+          feedback.className = ok ? 'form-alert success-alert mt-2' : 'form-alert error-alert mt-2';
+          feedback.classList.remove('hidden');
+          setTimeout(() => feedback.classList.add('hidden'), 4000);
+        }
+      } catch (e) {
+        console.warn('Error probando push:', e);
+      }
+    });
+  }
+
+  const btnUnlinkPushDevice = document.getElementById('btnUnlinkPushDevice');
+  if (btnUnlinkPushDevice) {
+    btnUnlinkPushDevice.addEventListener('click', async () => {
+      if (!confirm('¿Desvincular este dispositivo? Dejará de recibir notificaciones emergentes de nuevas citas.')) return;
+      await unlinkCurrentPushDevice();
+      const feedback = document.getElementById('pushActionFeedback');
+      if (feedback) {
+        feedback.textContent = 'Dispositivo desvinculado correctamente.';
+        feedback.className = 'form-alert success-alert mt-2';
+        feedback.classList.remove('hidden');
+        setTimeout(() => feedback.classList.add('hidden'), 3000);
       }
     });
   }

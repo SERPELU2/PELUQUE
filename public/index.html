@@ -12,8 +12,10 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="theme-color" content="#2C221E">
   <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
-  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png">
+  <link rel="apple-touch-icon" sizes="512x512" href="/icon-512.png">
 
   <!-- Fuentes elegantes y legibles -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -331,6 +333,15 @@
             </div>
           </div>
 
+          <!-- AVISO RÁPIDO PARA COMPLETAR ALERTAS EN IPHONE / MÓVIL TRAS INSTALAR -->
+          <div id="iosPushBanner" class="ios-push-banner hidden">
+            <div class="ios-push-banner-text">
+              <strong>🔔 Activa los avisos y sonido en este móvil</strong>
+              <span>Pulsa el botón para recibir notificaciones emergentes aunque tengas la app cerrada.</span>
+            </div>
+            <button id="btnActivateIosPush" type="button" class="btn btn-primary btn-sm">Activar ahora</button>
+          </div>
+
           <!-- PESTAÑAS DE NAVEGACIÓN DENTRO DEL PANEL -->
           <nav class="admin-tabs">
             <button class="tab-btn active" data-tab="tabAppointments">
@@ -484,6 +495,16 @@
                   <label for="cfgNewPassword">Nueva contraseña de acceso (opcional):</label>
                   <input type="password" id="cfgNewPassword" placeholder="Dejar en blanco para mantener la actual" class="form-control">
                 </div>
+              </div>
+
+              <div id="pushDevicesCard" class="settings-card">
+                <h4>🔔 Alertas y Dispositivos Vinculados</h4>
+                <p id="pushDevicesSummary" class="settings-subtitle">Comprobando estado de avisos en este móvil...</p>
+                <div class="push-device-actions">
+                  <button type="button" id="btnTestPushAlert" class="btn btn-secondary btn-sm">🔊 Probar alerta y sonido</button>
+                  <button type="button" id="btnUnlinkPushDevice" class="btn-danger-outline hidden">Desvincular este móvil</button>
+                </div>
+                <div id="pushActionFeedback" class="form-alert success-alert hidden mt-2"></div>
               </div>
 
               <div id="settingsFeedback" class="form-alert success-alert hidden">Configuración guardada correctamente</div>
