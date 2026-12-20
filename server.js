@@ -5,10 +5,41 @@ const crypto = require('node:crypto');
 const webpush = require('web-push');
 
 // Módulo de Base de Datos Turso (Persistencia permanente en la nube)
-const { db, initDatabase, getConfig, setConfig, getServicesNormalized } = require('./db_turso.js');
+const { db, initDatabase, getConfig, setConfig, getServicesNormalized, hashPassword, verifyPasswordHash, configCache } = require('./db_turso.js');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
+
+// Utilidad segura para decodificar componentes de URL sin provocar URIError (HTTP 500)
+function safeDecodeParam(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch (e) {
+    return null;
+  }
+}
+
+// Validación anti-SSRF para endpoints de notificaciones Push
+function isValidPushEndpoint(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    // Bloquear localhost, loopback, redes privadas e IPs literales internas
+    if (
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+      host.includes(':')
+    ) {
+      return false;
+    }
+    return host.length >= 4 && host.includes('.');
+  } catch (e) {
+    return false;
+  }
+}
 
 // Configuración de Web Push (Notificaciones Push en segundo plano para el móvil del peluquero)
 function getConfiguredWebPush() {
@@ -58,23 +89,37 @@ async function sendAdminPushNotification(payload) {
 // SISTEMA DE SEGURIDAD DEFENSIVA Y PROTECCIÓN
 // ========================================================
 
-// 1. Control de sesiones con expiración (24 horas)
+// 1. Control de sesiones con expiración (24 horas) y límite máximo
 const adminSessions = new Map(); // token -> { expiresAt: number }
+const MAX_ADMIN_SESSIONS = 50;
 
 function createAdminSession() {
+  if (adminSessions.size >= MAX_ADMIN_SESSIONS) {
+    const now = Date.now();
+    for (const [t, s] of adminSessions.entries()) {
+      if (now > s.expiresAt) adminSessions.delete(t);
+    }
+    if (adminSessions.size >= MAX_ADMIN_SESSIONS) {
+      const oldestKey = adminSessions.keys().next().value;
+      if (oldestKey) adminSessions.delete(oldestKey);
+    }
+  }
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24h
   adminSessions.set(token, { expiresAt });
   return token;
 }
 
-function checkAdminAuth(req) {
+function getBearerToken(req) {
   const authHeader = req.headers['authorization'];
-  if (!authHeader) return false;
-  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!authHeader || !/^Bearer\s+/i.test(authHeader)) return '';
+  return authHeader.replace(/^Bearer\s+/i, '').trim();
+}
+
+function isValidAdminToken(token) {
+  if (!token || typeof token !== 'string') return false;
   const session = adminSessions.get(token);
   if (!session) return false;
-
   if (Date.now() > session.expiresAt) {
     adminSessions.delete(token);
     return false;
@@ -82,7 +127,12 @@ function checkAdminAuth(req) {
   return true;
 }
 
-// Limpieza periódica de sesiones caducadas cada hora
+function checkAdminAuth(req) {
+  const token = getBearerToken(req);
+  return isValidAdminToken(token);
+}
+
+// Limpieza periódica de sesiones y rate-limits caducados
 setInterval(() => {
   const now = Date.now();
   for (const [token, session] of adminSessions.entries()) {
@@ -90,14 +140,18 @@ setInterval(() => {
       adminSessions.delete(token);
     }
   }
-}, 60 * 60 * 1000);
+  for (const map of Object.values(rateLimits)) {
+    for (const [ip, rec] of map.entries()) {
+      if (now > rec.resetAt && now > rec.blockedUntil) {
+        map.delete(ip);
+      }
+    }
+  }
+}, 15 * 60 * 1000);
 
-// 2. Comparación segura contra ataques de temporización (Timing Attacks)
+// 2. Comparación segura de contraseñas con scrypt + timingSafeEqual
 function verifyPasswordSafe(inputPassword, storedPassword) {
-  if (typeof inputPassword !== 'string' || typeof storedPassword !== 'string') return false;
-  const h1 = crypto.createHash('sha256').update(inputPassword).digest();
-  const h2 = crypto.createHash('sha256').update(storedPassword).digest();
-  return crypto.timingSafeEqual(h1, h2);
+  return verifyPasswordHash(inputPassword, storedPassword);
 }
 
 // 3. Limitador de tasa (Rate Limiting) contra ataques de fuerza bruta y DoS
@@ -109,6 +163,14 @@ const rateLimits = {
 function checkRateLimit(ip, type, maxAttempts, windowMs, blockDurationMs) {
   const map = rateLimits[type];
   const now = Date.now();
+  // Tope defensivo contra ataques con rotación masiva de IPs
+  if (map.size > 5000 && !map.has(ip)) {
+    for (const [k, v] of map.entries()) {
+      if (now > v.resetAt && now > v.blockedUntil) map.delete(k);
+    }
+    if (map.size > 5000) map.clear();
+  }
+
   const record = map.get(ip) || { count: 0, resetAt: now + windowMs, blockedUntil: 0 };
 
   if (record.blockedUntil > now) {
@@ -133,15 +195,25 @@ function checkRateLimit(ip, type, maxAttempts, windowMs, blockDurationMs) {
 }
 
 function getClientIp(req) {
-  return req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || '127.0.0.1';
+  // En proxies como Render/Cloudflare, usar la última IP agregada por el proxy fiable antes que el primer header editable
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    const parts = xff.split(',').map(p => p.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
+  }
+  return req.socket.remoteAddress || '127.0.0.1';
 }
 
-// 4. Clientes suscritos a Server-Sent Events (SSE)
+// 4. Clientes suscritos a Server-Sent Events (SSE) con separación Público / Admin
 const sseClients = new Set();
+const MAX_SSE_CLIENTS = 150;
 
-function broadcastEvent(eventType, payload) {
+function broadcastEvent(eventType, payload, adminOnly = false) {
   const dataString = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const client of sseClients) {
+    if (adminOnly && !client.isAdmin) continue;
     try {
       client.res.write(dataString);
     } catch (err) {
@@ -313,7 +385,26 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://api.qrserver.com; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+  );
+  if (req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+
+  // CORS restringido al mismo origen (no permitir peticiones desde dominios ajenos)
+  const origin = req.headers['origin'];
+  if (origin && req.headers['host']) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === req.headers['host']) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } catch (e) {}
+  }
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
 
@@ -324,8 +415,25 @@ const server = http.createServer(async (req, res) => {
 
   // --- API PÚBLICA ---
 
-  // 1. Canal SSE en tiempo real
+  // 1. Canal SSE en tiempo real (con control de conexiones y separación Público / Admin)
   if (pathname === '/api/events' && method === 'GET') {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Servidor ocupado' }));
+    }
+
+    let ipConnections = 0;
+    for (const c of sseClients) {
+      if (c.ip === clientIp) ipConnections++;
+    }
+    if (ipConnections >= 5) {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Demasiadas conexiones en tiempo real desde esta IP' }));
+    }
+
+    const tokenParam = urlObj.searchParams.get('token') || '';
+    const isAdminClient = isValidAdminToken(tokenParam);
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
@@ -333,7 +441,7 @@ const server = http.createServer(async (req, res) => {
     });
     res.write('event: connected\ndata: {"status":"connected"}\n\n');
 
-    const client = { res, id: crypto.randomUUID() };
+    const client = { res, id: crypto.randomUUID(), ip: clientIp, isAdmin: isAdminClient };
     sseClients.add(client);
 
     req.on('close', () => {
@@ -398,17 +506,24 @@ const server = http.createServer(async (req, res) => {
         }));
       }
 
-      // Validaciones estrictas
+      // Validaciones estrictas de fecha y hora
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'Formato de fecha u hora no válido' }));
       }
 
-      // Sanitizar texto para evitar ataques XSS
-      const cleanName = String(client_name).trim().replace(/[<>]/g, '').substring(0, 60);
+      const [bookH, bookM] = time.split(':').map(Number);
+      if (bookH < 0 || bookH > 23 || bookM < 0 || bookM > 59) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Hora fuera de rango válido' }));
+      }
+
+      // Sanitizar texto y eliminar caracteres de control y <> para evitar XSS
+      const stripUnsafe = (v) => String(v || '').replace(/[<>]/g, '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim();
+      const cleanName = stripUnsafe(client_name).substring(0, 60);
       const cleanPhone = String(client_phone).replace(/\D/g, '').substring(0, 15);
-      const cleanService = String(service).trim().replace(/[<>]/g, '').substring(0, 60);
-      const cleanNotes = notes ? String(notes).trim().replace(/[<>]/g, '').substring(0, 256) : '';
+      const cleanService = stripUnsafe(service).substring(0, 60);
+      const cleanNotes = notes ? stripUnsafe(notes).substring(0, 256) : '';
 
       if (cleanName.length < 2) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -420,13 +535,16 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'Número de teléfono no válido' }));
       }
 
-      // Obtener duración del servicio seleccionado
+      // Obtener duración del servicio seleccionado y verificar que el servicio existe
       const allServices = getServicesNormalized();
       const srvObj = allServices.find(s => s.name === cleanService);
+      if (allServices.length > 0 && !srvObj) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'El servicio seleccionado no está disponible' }));
+      }
       const slotMinutes = parseInt(getConfig('slot_duration_minutes') || '45', 10);
       const duration = srvObj ? srvObj.duration : slotMinutes;
 
-      const [bookH, bookM] = time.split(':').map(Number);
       const bookStart = bookH * 60 + bookM;
       const bookEnd = bookStart + duration;
 
@@ -476,18 +594,24 @@ const server = http.createServer(async (req, res) => {
         `, [cleanName, cleanPhone]);
       }
 
-      // Notificar en tiempo real (SSE con app abierta)
+      // Notificar al canal público SOLO estado anónimo (sin datos personales PII)
       broadcastEvent('slot_update', { 
-        appointmentId: info.lastInsertRowid,
         date, 
         time, 
         status: 'pending',
+        duration
+      });
+
+      // Notificar datos completos ÚNICAMENTE a clientes SSE autenticados como administrador
+      broadcastEvent('admin_new_booking', {
+        appointmentId: info.lastInsertRowid,
+        date,
+        time,
+        status: 'pending',
         duration,
         client_name: cleanName,
-        client_phone: cleanPhone,
-        service: cleanService,
-        notes: cleanNotes
-      });
+        service: cleanService
+      }, true);
 
       // Enviar Notificación Push en segundo plano a los móviles del peluquero vinculados
       const notesSnippet = cleanNotes ? ` ("${cleanNotes.slice(0, 60)}")` : '';
@@ -528,11 +652,16 @@ const server = http.createServer(async (req, res) => {
 
     try {
       const { password } = await parseJsonBody(req);
-      const actualPassword = getConfig('admin_password') || 'pelu1234';
+      const actualPassword = getConfig('admin_password');
 
-      if (!password || !verifyPasswordSafe(String(password), actualPassword)) {
+      if (!password || !actualPassword || !verifyPasswordSafe(String(password), actualPassword)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'Contraseña incorrecta' }));
+      }
+
+      // Si la contraseña aún estaba sin hashear, actualizarla a scrypt
+      if (!actualPassword.startsWith('scrypt$')) {
+        await setConfig('admin_password', hashPassword(String(password)));
       }
 
       rateLimits.loginAttempts.delete(clientIp);
@@ -552,6 +681,14 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: 'Acceso no autorizado o sesión caducada' }));
     }
+  }
+
+  // 5B. Cerrar sesión e invalidar token en el servidor
+  if (pathname === '/api/admin/logout' && method === 'POST') {
+    const token = getBearerToken(req);
+    if (token) adminSessions.delete(token);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ success: true }));
   }
 
   // 6. Listado de citas de admin: Solo se muestran las de hoy y futuras, ocultándose siempre las pasadas
@@ -714,10 +851,10 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 9. Configuración de horarios y contraseña
+  // 9. Configuración de horarios y contraseña (nunca devolver admin_password)
   if (pathname === '/api/admin/settings' && method === 'GET') {
     const settings = {
-      admin_password: getConfig('admin_password'),
+      has_password: Boolean(getConfig('admin_password')),
       peluquero_name: getConfig('peluquero_name'),
       peluquero_phone: getConfig('peluquero_phone'),
       slot_duration_minutes: parseInt(getConfig('slot_duration_minutes') || '45', 10),
@@ -736,18 +873,41 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/admin/settings' && method === 'POST') {
     try {
       const data = await parseJsonBody(req);
+      let passwordChanged = false;
 
-      if (data.admin_password && String(data.admin_password).trim().length >= 4) {
-        await setConfig('admin_password', String(data.admin_password).trim());
+      if (data.admin_password !== undefined && String(data.admin_password).trim().length > 0) {
+        const cleanPass = String(data.admin_password).trim();
+        if (cleanPass.length < 4 || cleanPass.length > 128) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'La contraseña debe tener entre 4 y 128 caracteres' }));
+        }
+        await setConfig('admin_password', hashPassword(cleanPass));
+        passwordChanged = true;
       }
       if (data.peluquero_name) await setConfig('peluquero_name', String(data.peluquero_name).trim().replace(/[<>]/g, '').substring(0, 80));
       if (data.peluquero_phone) await setConfig('peluquero_phone', String(data.peluquero_phone).replace(/\D/g, '').substring(0, 15));
-      if (data.slot_duration_minutes) await setConfig('slot_duration_minutes', data.slot_duration_minutes);
+      if (data.slot_duration_minutes) {
+        const dur = parseInt(data.slot_duration_minutes, 10);
+        if (!isNaN(dur) && dur >= 15 && dur <= 240) {
+          await setConfig('slot_duration_minutes', String(dur));
+        }
+      }
       if (data.morning_start && /^\d{2}:\d{2}$/.test(data.morning_start)) await setConfig('morning_start', data.morning_start);
       if (data.morning_end && /^\d{2}:\d{2}$/.test(data.morning_end)) await setConfig('morning_end', data.morning_end);
       if (data.afternoon_start && /^\d{2}:\d{2}$/.test(data.afternoon_start)) await setConfig('afternoon_start', data.afternoon_start);
       if (data.afternoon_end && /^\d{2}:\d{2}$/.test(data.afternoon_end)) await setConfig('afternoon_end', data.afternoon_end);
-      if (Array.isArray(data.working_days)) await setConfig('working_days', JSON.stringify(data.working_days));
+      if (Array.isArray(data.working_days)) {
+        const validDays = data.working_days.map(Number).filter(n => Number.isInteger(n) && n >= 0 && n <= 6);
+        await setConfig('working_days', JSON.stringify([...new Set(validDays)]));
+      }
+
+      // Si cambió la contraseña, revocar cualquier otra sesión anterior por seguridad
+      if (passwordChanged) {
+        const currentToken = getBearerToken(req);
+        for (const t of adminSessions.keys()) {
+          if (t !== currentToken) adminSessions.delete(t);
+        }
+      }
 
       broadcastEvent('settings_updated', { message: 'Configuración de horarios actualizada' });
 
@@ -798,7 +958,11 @@ const server = http.createServer(async (req, res) => {
   // Detalle de ficha: historial de citas acumuladas por teléfono y última observación
   if (pathname.startsWith('/api/admin/friends/') && !pathname.endsWith('/notes') && method === 'GET') {
     const rawParam = pathname.replace('/api/admin/friends/', '');
-    const clientParam = decodeURIComponent(rawParam);
+    const clientParam = safeDecodeParam(rawParam);
+    if (clientParam === null) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Parámetro de URL no válido' }));
+    }
 
     try {
       let friend = null;
@@ -845,7 +1009,11 @@ const server = http.createServer(async (req, res) => {
     try {
       const parts = pathname.split('/');
       const rawParam = parts[parts.length - 2];
-      const clientParam = decodeURIComponent(rawParam);
+      const clientParam = safeDecodeParam(rawParam);
+      if (clientParam === null) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Parámetro de URL no válido' }));
+      }
       const { notes } = await parseJsonBody(req);
       const cleanNotes = String(notes || '').replace(/[<>]/g, '').substring(0, 3000);
 
@@ -869,7 +1037,11 @@ const server = http.createServer(async (req, res) => {
     try {
       const parts = pathname.split('/');
       const rawParam = parts[parts.length - 1];
-      const clientParam = decodeURIComponent(rawParam);
+      const clientParam = safeDecodeParam(rawParam);
+      if (clientParam === null) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'Parámetro de URL no válido' }));
+      }
 
       if (/^\d+$/.test(clientParam)) {
         await db.run('DELETE FROM friend_cards WHERE id = ?', [parseInt(clientParam, 10)]);
@@ -920,9 +1092,9 @@ const server = http.createServer(async (req, res) => {
       const sub = body && body.subscription;
       const deviceLabel = String(body && body.deviceLabel ? body.deviceLabel : 'Móvil Peluquero').replace(/[<>]/g, '').substring(0, 80);
 
-      if (!sub || !sub.endpoint || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) {
+      if (!sub || !sub.endpoint || !sub.keys || !sub.keys.p256dh || !sub.keys.auth || !isValidPushEndpoint(sub.endpoint)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'Suscripción push inválida' }));
+        return res.end(JSON.stringify({ error: 'Suscripción push inválida o endpoint no permitido' }));
       }
 
       await db.run(`
@@ -977,14 +1149,16 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 11. DESCARGAR COPIA DE SEGURIDAD (BACKUP JSON COMPLETO)
+  // 11. DESCARGAR COPIA DE SEGURIDAD (BACKUP JSON SEGURO - SIN SECRETOS NI CLAVES PRIVADAS)
   if (pathname === '/api/admin/backup' && method === 'GET') {
     try {
+      const allConfig = await db.all('SELECT key, value FROM config');
+      const safeConfig = allConfig.filter(c => !['admin_password', 'vapid_private_key', 'vapid_public_key'].includes(c.key));
       const backupData = {
         app: 'Peluqueria Antigravity',
         version: '1.0',
         exported_at: new Date().toISOString(),
-        config: await db.all('SELECT key, value FROM config'),
+        config: safeConfig,
         appointments: await db.all('SELECT * FROM appointments'),
         friend_cards: await db.all('SELECT * FROM friend_cards'),
         blocked_days: await db.all('SELECT * FROM blocked_days')
@@ -1003,7 +1177,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 12. RESTAURAR COPIA DE SEGURIDAD (IMPORTACIÓN ATÓMICA EN TURSO)
+  // 12. RESTAURAR COPIA DE SEGURIDAD (IMPORTACIÓN ATÓMICA CON LISTA BLANCA)
   if (pathname === '/api/admin/restore' && method === 'POST') {
     try {
       const body = await parseJsonBody(req);
@@ -1012,11 +1186,23 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'El archivo no tiene un formato de copia de seguridad válido' }));
       }
 
+      const ALLOWED_CONFIG_KEYS = new Set([
+        'peluquero_name',
+        'peluquero_phone',
+        'slot_duration_minutes',
+        'morning_start',
+        'morning_end',
+        'afternoon_start',
+        'afternoon_end',
+        'working_days',
+        'services'
+      ]);
+
       const batchStatements = [];
 
       if (Array.isArray(body.config)) {
         for (const item of body.config) {
-          if (item.key && item.value !== undefined) {
+          if (item && ALLOWED_CONFIG_KEYS.has(item.key) && item.value !== undefined) {
             batchStatements.push({
               sql: `INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
               args: [item.key, String(item.value)]
@@ -1027,7 +1213,12 @@ const server = http.createServer(async (req, res) => {
 
       if (Array.isArray(body.appointments)) {
         batchStatements.push({ sql: 'DELETE FROM appointments', args: [] });
+        const validStatuses = new Set(['pending', 'confirmed', 'cancelled']);
         for (const app of body.appointments) {
+          if (!app || !/^\d{4}-\d{2}-\d{2}$/.test(String(app.date || '')) || !/^\d{2}:\d{2}$/.test(String(app.time || ''))) {
+            continue;
+          }
+          const st = validStatuses.has(app.status) ? app.status : 'pending';
           batchStatements.push({
             sql: `INSERT INTO appointments (id, date, time, client_name, client_phone, service, status, duration, notes, created_at, updated_at)
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1035,12 +1226,12 @@ const server = http.createServer(async (req, res) => {
               app.id || null,
               app.date,
               app.time,
-              app.client_name,
-              app.client_phone,
-              app.service,
-              app.status,
-              app.duration || 45,
-              app.notes || '',
+              String(app.client_name || '').replace(/[<>]/g, '').substring(0, 60),
+              String(app.client_phone || '').replace(/\D/g, '').substring(0, 15),
+              String(app.service || '').replace(/[<>]/g, '').substring(0, 60),
+              st,
+              Math.max(15, parseInt(app.duration || 45, 10) || 45),
+              String(app.notes || '').replace(/[<>]/g, '').substring(0, 256),
               app.created_at || new Date().toISOString(),
               app.updated_at || new Date().toISOString()
             ]
@@ -1051,13 +1242,14 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(body.friend_cards)) {
         batchStatements.push({ sql: 'DELETE FROM friend_cards', args: [] });
         for (const f of body.friend_cards) {
+          if (!f || !f.client_name) continue;
           batchStatements.push({
             sql: `INSERT INTO friend_cards (id, client_name, client_phone, notes, updated_at) VALUES (?, ?, ?, ?, ?)`,
             args: [
               f.id || null,
-              f.client_name,
-              f.client_phone || '',
-              f.notes || '',
+              String(f.client_name).replace(/[<>]/g, '').substring(0, 60),
+              String(f.client_phone || '').replace(/\D/g, '').substring(0, 15),
+              String(f.notes || '').replace(/[<>]/g, '').substring(0, 3000),
               f.updated_at || new Date().toISOString()
             ]
           });
@@ -1067,9 +1259,10 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(body.blocked_days)) {
         batchStatements.push({ sql: 'DELETE FROM blocked_days', args: [] });
         for (const b of body.blocked_days) {
+          if (!b || !/^\d{4}-\d{2}-\d{2}$/.test(String(b.date || ''))) continue;
           batchStatements.push({
             sql: `INSERT INTO blocked_days (date, reason) VALUES (?, ?)`,
-            args: [b.date, b.reason || 'Día libre']
+            args: [b.date, String(b.reason || 'Día libre').replace(/[<>]/g, '').substring(0, 120)]
           });
         }
       }
@@ -1078,10 +1271,10 @@ const server = http.createServer(async (req, res) => {
         await db.batch(batchStatements);
       }
 
-      // Refrescar caché de configuraciones
+      // Refrescar caché en memoria sin reescribir en BD
       const updatedConfig = await db.all('SELECT key, value FROM config');
       for (const row of updatedConfig) {
-        setConfig(row.key, row.value);
+        configCache.set(row.key, row.value);
       }
 
       broadcastEvent('settings_updated', { message: 'Copia de seguridad restaurada' });
@@ -1102,17 +1295,24 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // --- SERVIR ARCHIVOS ESTÁTICOS CON PROTECCIÓN PATH TRAVERSAL ESTRICTA ---
+  // --- SERVIR ARCHIVOS ESTÁTICOS CON PROTECCIÓN PATH TRAVERSAL Y DOTFILES ESTRICTA ---
   if (method === 'GET') {
-    if (pathname.includes('..') || pathname.includes('%2e') || pathname.includes('%2E')) {
+    const decodedPath = safeDecodeParam(pathname);
+    if (
+      decodedPath === null ||
+      decodedPath.includes('..') ||
+      decodedPath.includes('\0') ||
+      decodedPath.includes('\\') ||
+      decodedPath.split('/').some(seg => seg.startsWith('.'))
+    ) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('Acceso denegado');
     }
 
-    const sanitizedPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    const sanitizedPath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
     const resolvedPath = path.resolve(PUBLIC_DIR, sanitizedPath);
 
-    if (!resolvedPath.startsWith(PUBLIC_DIR)) {
+    if (resolvedPath !== PUBLIC_DIR && !resolvedPath.startsWith(PUBLIC_DIR + path.sep)) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('Acceso denegado');
     }
@@ -1160,8 +1360,7 @@ const server = http.createServer(async (req, res) => {
       console.log(`=======================================================`);
       console.log(`💈 Servidor Peluquería Activo en: http://localhost:${PORT}`);
       console.log(`☁️ Base de Datos Turso Conectada (Persistencia permanente)`);
-      console.log(`🛡️ Rate limiting, Sanitización y Sesiones 24h activas`);
-      console.log(`🔑 Contraseña de acceso por defecto: pelu1234`);
+      console.log(`🛡️ Rate limiting, CSP, scrypt y Sesiones 24h activas`);
       console.log(`=======================================================`);
     });
   } catch (err) {

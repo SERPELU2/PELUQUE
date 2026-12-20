@@ -4,11 +4,37 @@
 // ========================================================
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
-// Credenciales de Turso (obtenidas del entorno o configuradas para la peluquería)
+// Credenciales de Turso (priorizar siempre variables de entorno en Render)
+const HAS_ENV_TURSO = Boolean(process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN);
 const TURSO_URL = process.env.TURSO_DATABASE_URL || 'https://peluque-serpelu2.aws-eu-central-1.turso.io';
 const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || 'eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3OTU5ODM0NDYsImlkIjoiMDFhMjI4ZjMtYzcwMS03ZjkxLTk4NDktZjhmOGE2OTc1YTc4Iiwia2lkIjoiX01WOEw5djNzMUVFV3NzMndVZmtrMVNnVTRQUDdfb1lkZnZlZkR1TldRMCIsInJpZCI6ImM0ODY3ODZmLTBiMTMtNDM4OC1hYzUyLTk3ZjU1MTNiNzM2NCJ9.hczehehHLpsV_8qmjMhL36yrz29UhkZU7RK9QBCPIFhHtYF-vhB9nJkozo68IPp1MT3CNg_2sAmXlZ2dfREhCw';
+
+// Hashing seguro de contraseñas con scrypt + sal aleatoria de 16 bytes
+function hashPassword(plainPassword) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plainPassword), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPasswordHash(inputPassword, storedValue) {
+  if (typeof inputPassword !== 'string' || typeof storedValue !== 'string') return false;
+  if (storedValue.startsWith('scrypt$')) {
+    const parts = storedValue.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, expectedHex] = parts;
+    const derived = crypto.scryptSync(inputPassword, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  // Compatibilidad temporal para contraseñas antiguas aún sin migrar
+  const h1 = crypto.createHash('sha256').update(inputPassword).digest();
+  const h2 = crypto.createHash('sha256').update(storedValue).digest();
+  return crypto.timingSafeEqual(h1, h2);
+}
 
 // Normalizar URL a HTTPS
 function getTursoEndpoint(rawUrl) {
@@ -294,6 +320,19 @@ function initLocalDatabase() {
   }
 }
 
+async function ensureHashedAdminPassword() {
+  const current = getConfig('admin_password');
+  if (!current) {
+    const initialPass = process.env.ADMIN_INITIAL_PASSWORD || 'pelu1234';
+    await setConfig('admin_password', hashPassword(initialPass));
+    return;
+  }
+  if (!current.startsWith('scrypt$')) {
+    await setConfig('admin_password', hashPassword(current));
+    console.log('🔐 Contraseña de administrador migrada a formato cifrado scrypt.');
+  }
+}
+
 async function ensureVapidKeys() {
   const pub = process.env.VAPID_PUBLIC_KEY || getConfig('vapid_public_key');
   const priv = process.env.VAPID_PRIVATE_KEY || getConfig('vapid_private_key');
@@ -330,6 +369,7 @@ async function initDatabase() {
     console.warn('🔄 Activando modo de respaldo SQLite local (peluqueria.db)...');
     useLocalFallback = true;
     initLocalDatabase();
+    await ensureHashedAdminPassword();
     await ensureVapidKeys();
     console.log(`✅ Base de datos local lista. (${configCache.size} parámetros en caché)`);
     return;
@@ -413,7 +453,7 @@ async function initDatabase() {
   if (rows.length === 0) {
     console.log('Sembrando configuración inicial en Turso...');
     const defaults = [
-      ['admin_password', 'pelu1234'],
+      ['admin_password', hashPassword(process.env.ADMIN_INITIAL_PASSWORD || 'pelu1234')],
       ['peluquero_name', 'Estudio de Peluquería'],
       ['peluquero_phone', '34600000000'],
       ['slot_duration_minutes', '45'],
@@ -442,7 +482,12 @@ async function initDatabase() {
     }
   }
 
+  await ensureHashedAdminPassword();
   await ensureVapidKeys();
+
+  if (!HAS_ENV_TURSO) {
+    console.warn('⚠️ AVISO DE SEGURIDAD: Configura TURSO_DATABASE_URL y TURSO_AUTH_TOKEN como variables de entorno en Render y rota el token expuesto en GitHub.');
+  }
 
   console.log(`✅ Base de datos Turso lista y conectada. (${configCache.size} parámetros en caché)`);
 }
@@ -453,5 +498,7 @@ module.exports = {
   getConfig,
   setConfig,
   getServicesNormalized,
-  configCache
+  configCache,
+  hashPassword,
+  verifyPasswordHash
 };
