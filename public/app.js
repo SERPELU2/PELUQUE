@@ -298,11 +298,20 @@ function renderSlotsGroup(container, slots) {
 // ========================================================
 // TIEMPO REAL: SERVER-SENT EVENTS (SSE)
 // ========================================================
+let activeEventSource = null;
+
 function initRealtimeEvents() {
   const liveIndicator = document.getElementById('liveIndicator');
 
+  if (activeEventSource) {
+    try { activeEventSource.close(); } catch (e) {}
+    activeEventSource = null;
+  }
+
   try {
-    const eventSource = new EventSource('/api/events');
+    const sseUrl = state.adminToken ? `/api/events?token=${encodeURIComponent(state.adminToken)}` : '/api/events';
+    const eventSource = new EventSource(sseUrl);
+    activeEventSource = eventSource;
 
     eventSource.onopen = () => {
       liveIndicator.style.opacity = '1';
@@ -316,22 +325,24 @@ function initRealtimeEvents() {
       if (state.adminToken && !document.getElementById('adminModal').classList.contains('hidden')) {
         loadAdminAppointments();
       }
+    });
 
-      if (data.status === 'pending' && state.adminToken) {
-        const appKey = data.appointmentId || `${data.date}_${data.time}`;
-        if (!notifiedAppointmentIds.has(appKey)) {
-          notifiedAppointmentIds.add(appKey);
-          playChimeSound();
-          if (!state.isPushSubscribedOnServer) {
-            const clientName = data.client_name || 'Un amigo';
-            const srvName = data.service || 'Cita';
-            const duration = data.duration ? ` (${data.duration} min)` : '';
-            triggerPushNotification(
-              '💈 ¡Nueva cita por aprobar!',
-              `${clientName} ha solicitado ${srvName}${duration} el ${data.date} a las ${data.time} h.`,
-              `cita-peluqueria-${appKey}`
-            );
-          }
+    eventSource.addEventListener('admin_new_booking', (e) => {
+      if (!state.adminToken) return;
+      const data = JSON.parse(e.data);
+      const appKey = data.appointmentId || `${data.date}_${data.time}`;
+      if (!notifiedAppointmentIds.has(appKey)) {
+        notifiedAppointmentIds.add(appKey);
+        playChimeSound();
+        if (!state.isPushSubscribedOnServer) {
+          const clientName = data.client_name || 'Un amigo';
+          const srvName = data.service || 'Cita';
+          const duration = data.duration ? ` (${data.duration} min)` : '';
+          triggerPushNotification(
+            '💈 ¡Nueva cita por aprobar!',
+            `${clientName} ha solicitado ${srvName}${duration} el ${data.date} a las ${data.time} h.`,
+            `cita-peluqueria-${appKey}`
+          );
         }
       }
     });
@@ -534,6 +545,7 @@ document.getElementById('adminLoginForm').addEventListener('submit', async (e) =
 
     loadActiveAdminTab();
     syncAdminPushStatus();
+    initRealtimeEvents();
 
   } catch (err) {
     errorEl.textContent = err.message;
@@ -541,10 +553,21 @@ document.getElementById('adminLoginForm').addEventListener('submit', async (e) =
   }
 });
 
-// Cerrar sesión
-document.getElementById('btnLogoutAdmin').addEventListener('click', () => {
+// Cerrar sesión (revocar token en servidor y reiniciar SSE como público)
+document.getElementById('btnLogoutAdmin').addEventListener('click', async () => {
+  const currentToken = state.adminToken;
   state.adminToken = null;
+  state.isPushSubscribedOnServer = false;
   localStorage.removeItem('pelu_admin_token');
+
+  if (currentToken) {
+    fetch('/api/admin/logout', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${currentToken}` }
+    }).catch(() => {});
+  }
+
+  initRealtimeEvents();
   document.getElementById('adminDashboardView').classList.add('hidden');
   document.getElementById('adminLoginView').classList.remove('hidden');
 });
