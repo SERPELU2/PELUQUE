@@ -7,10 +7,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
-// Credenciales de Turso (priorizar siempre variables de entorno en Render)
+// Credenciales de Turso: SOLO desde variables de entorno (nunca incrustadas en el código)
 const HAS_ENV_TURSO = Boolean(process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN);
-const TURSO_URL = process.env.TURSO_DATABASE_URL || 'https://peluque-serpelu2.aws-eu-central-1.turso.io';
-const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || 'eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3OTU5ODM0NDYsImlkIjoiMDFhMjI4ZjMtYzcwMS03ZjkxLTk4NDktZjhmOGE2OTc1YTc4Iiwia2lkIjoiX01WOEw5djNzMUVFV3NzMndVZmtrMVNnVTRQUDdfb1lkZnZlZkR1TldRMCIsInJpZCI6ImM0ODY3ODZmLTBiMTMtNDM4OC1hYzUyLTk3ZjU1MTNiNzM2NCJ9.hczehehHLpsV_8qmjMhL36yrz29UhkZU7RK9QBCPIFhHtYF-vhB9nJkozo68IPp1MT3CNg_2sAmXlZ2dfREhCw';
+const TURSO_URL = process.env.TURSO_DATABASE_URL || '';
+const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
 
 // Hashing seguro de contraseñas con scrypt + sal aleatoria de 16 bytes
 function hashPassword(plainPassword) {
@@ -47,7 +47,7 @@ function getTursoEndpoint(rawUrl) {
   return u.replace(/\/+$/, '') + '/v2/pipeline';
 }
 
-const PIPELINE_URL = getTursoEndpoint(TURSO_URL);
+const PIPELINE_URL = TURSO_URL ? getTursoEndpoint(TURSO_URL) : '';
 
 let useLocalFallback = false;
 let localDb = null;
@@ -73,6 +73,9 @@ function fromHranaVal(valObj) {
 
 // Ejecutar consulta individual contra Turso
 async function executeTurso(sql, args = []) {
+  if (!PIPELINE_URL || !TURSO_TOKEN) {
+    throw new Error('Variables de entorno TURSO_DATABASE_URL / TURSO_AUTH_TOKEN no configuradas');
+  }
   const hranaArgs = args.map(toHranaArg);
   const res = await fetch(PIPELINE_URL, {
     method: 'POST',
@@ -122,6 +125,9 @@ async function executeTurso(sql, args = []) {
 
 // Ejecutar lote de sentencias en una sola petición HTTP (transacciones)
 async function batchTurso(statements) {
+  if (!PIPELINE_URL || !TURSO_TOKEN) {
+    throw new Error('Variables de entorno TURSO_DATABASE_URL / TURSO_AUTH_TOKEN no configuradas');
+  }
   const requests = statements.map(item => {
     const sql = typeof item === 'string' ? item : item.sql;
     const args = (item.args || []).map(toHranaArg);
@@ -355,6 +361,17 @@ async function ensureVapidKeys() {
 
 // Inicialización de esquema y carga de caché
 async function initDatabase() {
+  if (!HAS_ENV_TURSO) {
+    console.warn('⚠️ Turso no está configurado (faltan TURSO_DATABASE_URL y/o TURSO_AUTH_TOKEN como variables de entorno).');
+    console.warn('🔄 Activando modo de respaldo SQLite local (peluqueria.db)...');
+    useLocalFallback = true;
+    initLocalDatabase();
+    await ensureHashedAdminPassword();
+    await ensureVapidKeys();
+    console.log(`✅ Base de datos local lista. (${configCache.size} parámetros en caché)`);
+    return;
+  }
+
   console.log('📡 Conectando a base de datos persistente Turso en:', TURSO_URL);
 
   let tursoAvailable = false;
@@ -484,10 +501,6 @@ async function initDatabase() {
 
   await ensureHashedAdminPassword();
   await ensureVapidKeys();
-
-  if (!HAS_ENV_TURSO) {
-    console.warn('⚠️ AVISO DE SEGURIDAD: Configura TURSO_DATABASE_URL y TURSO_AUTH_TOKEN como variables de entorno en Render y rota el token expuesto en GitHub.');
-  }
 
   console.log(`✅ Base de datos Turso lista y conectada. (${configCache.size} parámetros en caché)`);
 }
